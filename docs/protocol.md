@@ -1,0 +1,163 @@
+# Cursor agent backend: the wire protocol
+
+Everything here was verified live against Cursor 3.16.29 on 2026-08-20. It is what a
+pure-Go client needs; no CLI, no bundled runtime, no subprocess.
+
+## Endpoint
+
+```
+POST https://agentn.api5.cursor.sh/agent.v1.AgentService/<Method>
+```
+
+`agentn.global.api5.cursor.sh` answers identically. **HTTP/2 is mandatory** — forcing
+HTTP/1.1 returns a bare `464` with no body.
+
+This is *not* `api2.cursor.sh`. The older `aiserver.v1` chat RPCs still resolve there but
+are dead ends:
+
+| Path | Result |
+| --- | --- |
+| `aiserver.v1.AiService/StreamChat` | `ERROR_DEPRECATED`, at any client version |
+| `aiserver.v1.ChatService/StreamUnifiedChatWithTools` | `ERROR_GPT_4_VISION_PREVIEW_RATE_LIMIT` / "Update Required", regardless of header fidelity |
+
+Every public reverse-engineering project targets those two. That is why they no longer work.
+`api2.cursor.sh` is still correct for account and catalog reads (`DashboardService/GetMe`,
+`AiService/AvailableModels`, `DashboardService/GetCurrentPeriodUsage`).
+
+## Methods on `agent.v1.AgentService`
+
+| Method | Kind | Notes |
+| --- | --- | --- |
+| `Run` | BiDiStreaming | The real inference path. |
+| `RunSSE` | ServerStreaming | Read side of a bidi-over-SSE shim; takes only a `BidiRequestId`. Browsers need it, Go does not. |
+| `RunPoll` | ServerStreaming | Polling variant. |
+| `GetUsableModels` | Unary | 204 models. Its output maps 1:1 onto `agent.v1.ModelDetails`. |
+| `GetDefaultModelForCli` | Unary | |
+| `GetAllowedModelIntents` | Unary | Internal-only: "Invalid internal service header". |
+
+Go can drive `Run` directly, because `net/http` over HTTP/2 does full-duplex. That is the
+one place a Go client has it *easier* than Cursor's own TypeScript client.
+
+## Authentication
+
+`authorization: bearer <accessToken>`, where the token is read from Cursor's SQLite state DB:
+
+```
+~/Library/Application Support/Cursor/User/globalStorage/state.vscdb
+  SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken';   -- JWT, ~412 chars
+  SELECT value FROM ItemTable WHERE key='cursorAuth/refreshToken';  -- for renewal
+```
+
+It is a WorkOS session JWT (`iss=https://authentication.cursor.sh`, `aud=https://cursor.com`,
+`type=session`), valid ~60 days.
+
+## Headers
+
+Beyond `authorization`, the client sends the set below. The version gate on the *old*
+endpoint keys on these; the agent backend is more forgiving, but send them anyway.
+
+```
+content-type: application/connect+json     (or application/connect+proto)
+connect-protocol-version: 1
+x-cursor-checksum: <see below>
+x-cursor-client-version: 3.16.29
+x-cursor-client-type: ide                  # "glass" when the Glass layout is active
+x-cursor-client-os: darwin
+x-cursor-client-arch: arm64
+x-cursor-client-device-type: desktop
+x-cursor-timezone: <IANA zone>
+x-ghost-mode: false
+x-session-id: <uuid>
+```
+
+Do **not** send `x-cursor-client-commit`: the real client only sets it for Anysphere
+internal users. `x-client-key` and `x-cursor-config-version` are not set on this path either.
+
+### The checksum
+
+Two details that every published port gets wrong:
+
+```js
+const C = Math.floor(Date.now()/1e6),                       // ms / 1e6, not epoch ms
+      T = new Uint8Array([C>>40&255, C>>32&255, C>>24&255,  // JS shifts are MOD 32:
+                          C>>16&255, C>>8&255, C&255]);     // C>>40 === C>>8, C>>32 === C>>0
+```
+
+then a rolling XOR (`w=165; b[i] = (b[i]^w) + i%256; w = b[i]`), then **unpadded base64url**
+(`base64Fn: n => fx(Ri.wrap(n), !1, !0)`), concatenated as
+`<enc><machineId>/<macMachineId>`. Both ids come from `storage.json`
+(`telemetry.machineId`, `telemetry.macMachineId`, 64 hex chars each).
+
+A big-integer port yields zero bytes where the real client has data, and standard padded
+base64 changes the encoding. Get both right.
+
+## Framing
+
+Connect streaming framing, in both directions: `[flags:1][len:4 big-endian][payload]`.
+`flags & 0x02` marks the end-of-stream frame, whose JSON carries `{"error":{...}}` on failure.
+
+## The Run request
+
+`agent.v1.AgentClientMessage`, oneof on field 1 = `run_request`:
+
+```jsonc
+{"runRequest": {
+  "conversationState": {},          // REQUIRED. Empty object is fine for a fresh turn.
+  "action": {"userMessageAction": {
+    "userMessage": {"text": "...", "messageId": "<uuid>"},
+    "requestContext": {}
+  }},
+  "modelDetails": {                 // copy a row from GetUsableModels verbatim
+    "modelId": "composer-2.5", "displayModelId": "composer-2.5",
+    "displayName": "Composer 2.5", "displayNameShort": "Composer 2.5", "maxMode": false
+  },
+  "conversationId": "<uuid>"
+}}
+```
+
+Omitting `conversationState` fails with `invalid_argument: Conversation state is required`.
+Its real type is `agent.v1.ConversationStateStructure` (a minified var collision makes a
+naive bundle scrape report `UpdateEnvironmentVariablesResponse`; that is wrong).
+
+## The response stream
+
+Frames are `agent.v1.AgentServerMessage`. Observed on a minimal turn:
+
+| Envelope | Meaning |
+| --- | --- |
+| `interactionUpdate.heartbeat` | Keepalive. Ignore. |
+| `interactionUpdate.thinkingDelta` | Reasoning text, streamed. |
+| `interactionUpdate.textDelta` | **Assistant text, streamed.** |
+| `interactionUpdate.tokenDelta` | Incremental token count. |
+| `interactionUpdate.thinkingCompleted` / `stepCompleted` | Phase markers. |
+| `interactionUpdate.turnEnded` | **Final token accounting.** |
+| `kvServerMessage.setBlobArgs` | Server pushing conversation blobs for the client to store. |
+
+`turnEnded` is the usage record:
+
+```json
+{"turnEnded": {"inputTokens": "11835", "outputTokens": "247",
+               "cacheReadTokens": "11808", "cacheWriteTokens": "0", "reasoningTokens": "0"}}
+```
+
+Counts are **strings**, not numbers. Parse accordingly.
+
+## Tools
+
+`Run` is bidirectional because the *server* asks the *client* to execute tools —
+`ExecClientMessage` carries `shell_result`, `read_result`, `write_result`, `grep_result`.
+A gateway doing pure inference simply never services those requests, so nothing is ever
+executed locally.
+
+## Recovering the schema
+
+Cursor bundles protobuf-es v1, which keeps every message as a plain JS literal in
+`Cursor.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js`:
+
+```js
+Xyz = A.makeMessageType("agent.v1.Foo", () => [{no:1,name:"bar",kind:"scalar",T:9}])
+```
+
+so the whole schema (6252 messages, 520 enums, 1097 of them `agent.v1.*`) is recoverable by
+text alone. Beware minified variable reuse: resolve a `T:` reference by finding the
+assignment, and check whether that variable is assigned more than once.

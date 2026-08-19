@@ -1,8 +1,10 @@
 // Command cursor-agent is a CLIProxyAPI standard dynamic-library plugin that
-// exposes the models on a Cursor subscription through the Cursor Agent CLI.
+// exposes the models on a Cursor subscription to any OpenAI-compatible client.
 //
-// It declares two capabilities: model_registrar, to publish the model list, and
-// executor, to run chat-completions requests by shelling out to `cursor-agent`.
+// It speaks Cursor's agent backend directly over HTTP/2 (see docs/protocol.md):
+// no CLI, no bundled runtime, nothing spawned to serve a request. It declares
+// two capabilities: model_registrar, to publish the account's model list, and
+// executor, to run chat-completions requests.
 package main
 
 /*
@@ -48,12 +50,10 @@ static void store_host_api(const cliproxy_host_api* host) {
 import "C"
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +68,10 @@ const (
 	version  = "0.1.0"
 	author   = "Cotal-AI"
 	repoURL  = "https://github.com/Cotal-AI/cliproxy-cursor-provider"
+
+	// logoDataURI is inlined so the management panel can render the plugin
+	// icon without reaching out to a third-party host.
+	logoDataURI = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZD0iTTEyIDEuNSAyMS41IDd2MTBMMTIgMjIuNSAyLjUgMTdWN3oiIGZpbGw9IiMxMTEiLz48cGF0aCBkPSJNMTIgMS41IDIxLjUgNyAxMiAxMi41IDIuNSA3eiIgZmlsbD0iI2U2ZTZlNiIvPjxwYXRoIGQ9Ik0yMS41IDd2MTBMMTIgMjIuNXYtMTB6IiBmaWxsPSIjOWE5YTlhIi8+PHBhdGggZD0iTTIuNSA3IDEyIDEyLjV2MTBMMi41IDE3eiIgZmlsbD0iIzVjNWM1YyIvPjwvc3ZnPg=="
 )
 
 func main() {}
@@ -103,19 +107,41 @@ func errorEnvelope(code, message string) []byte {
 
 // config holds the plugin-owned fields from plugins.configs.cursor-agent.
 type config struct {
-	Binary    string `json:"binary"`
-	Mode      string `json:"mode"`
-	Workspace string `json:"workspace"`
-	Timeout   int    `json:"timeout_seconds"`
-	APIKey    string `json:"api_key"`
+	// AccessToken is the Cursor session JWT. On a workstation it is the value of
+	// cursorAuth/accessToken in Cursor's state.vscdb; on a server it is copied
+	// there once. See docs/protocol.md.
+	AccessToken  string `json:"access_token"`
+	MachineID    string `json:"machine_id"`
+	MacMachineID string `json:"mac_machine_id"`
+	Timeout      int    `json:"timeout_seconds"`
 }
 
 var (
 	mu      sync.RWMutex
-	current = config{Binary: "cursor-agent", Mode: "ask", Timeout: 600}
+	current = config{Timeout: 600}
 	// modelCache holds the discovered model ids; empty means "not yet discovered".
 	modelCache []string
+	client     *cursorClient
 )
+
+// clientFor returns a client bound to the current config, rebuilding it when the
+// credential changes. Returns nil when no token is configured.
+func clientFor() *cursorClient {
+	cfg := snapshot()
+	if cfg.AccessToken == "" {
+		return nil
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if client == nil || client.token != cfg.AccessToken {
+		timeout := time.Duration(cfg.Timeout) * time.Second
+		if timeout <= 0 {
+			timeout = 600 * time.Second
+		}
+		client = newCursorClient(cfg.AccessToken, cfg.MachineID, cfg.MacMachineID, timeout)
+	}
+	return client
+}
 
 func snapshot() config {
 	mu.RLock()
@@ -123,9 +149,9 @@ func snapshot() config {
 	return current
 }
 
-// There is deliberately no hardcoded fallback model list. If the CLI is absent
-// or not logged in, the plugin registers no models at all rather than
-// advertising names the gateway would then fail to serve.
+// There is deliberately no hardcoded fallback model list. If the account has no
+// token or the backend refuses, the plugin registers no models at all rather
+// than advertising names the gateway would then fail to serve.
 
 // ---------- C ABI ----------
 
@@ -197,6 +223,17 @@ func handleMethod(method string, body []byte) []byte {
 		return okEnvelope(map[string]any{})
 	case "model.register":
 		return okEnvelope(modelRegistration())
+	case "auth.identifier":
+		return okEnvelope(map[string]string{"identifier": pluginID})
+	case "auth.parse":
+		return authParse(body)
+	case "auth.refresh":
+		// The session token is supplied by configuration; there is nothing for
+		// the host to rotate. It is a WorkOS session JWT valid ~60 days.
+		return okEnvelope(map[string]any{
+			"Auth":             authRecord(),
+			"NextRefreshAfter": time.Now().Add(24 * time.Hour).UTC(),
+		})
 	case "executor.identifier":
 		return okEnvelope(map[string]string{"identifier": pluginID})
 	case "executor.execute":
@@ -204,7 +241,8 @@ func handleMethod(method string, body []byte) []byte {
 	case "executor.execute_stream":
 		return execute(body, true)
 	case "executor.count_tokens":
-		// The Cursor Agent CLI reports no token counts, so refuse to invent one.
+		// The backend reports counts only when a turn ends (see runResult.Usage),
+		// so there is no pre-flight estimate to give. Refuse to invent one.
 		return okEnvelope(map[string]any{"Payload": []byte(`{"total_tokens":0}`)})
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method)
@@ -219,12 +257,12 @@ func registration() map[string]any {
 			"Version":          version,
 			"Author":           author,
 			"GitHubRepository": repoURL,
+			"Logo":             logoDataURI,
 			"ConfigFields": []map[string]any{
-				{"Name": "binary", "Type": "string", "Description": "Path to the cursor-agent executable."},
-				{"Name": "mode", "Type": "enum", "EnumValues": []string{"ask", "plan", "agent"}, "Description": "Cursor agent mode. ask and plan are read-only."},
-				{"Name": "workspace", "Type": "string", "Description": "Workspace directory for the agent."},
+				{"Name": "access_token", "Type": "string", "Secret": true, "Description": "Cursor session token (cursorAuth/accessToken from Cursor's state.vscdb)."},
+				{"Name": "machine_id", "Type": "string", "Description": "telemetry.machineId from Cursor's storage.json. Used for the request checksum."},
+				{"Name": "mac_machine_id", "Type": "string", "Description": "telemetry.macMachineId from Cursor's storage.json."},
 				{"Name": "timeout_seconds", "Type": "int", "Description": "Per-request timeout in seconds."},
-				{"Name": "api_key", "Type": "string", "Description": "Optional Cursor API key. Leave empty to use the CLI's own login."},
 			},
 		},
 		"capabilities": map[string]any{
@@ -247,22 +285,21 @@ func applyConfig(body []byte) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if req.Config.Binary != "" {
-		current.Binary = req.Config.Binary
+	if req.Config.AccessToken != "" {
+		current.AccessToken = req.Config.AccessToken
 	}
-	if req.Config.Mode != "" {
-		current.Mode = req.Config.Mode
+	if req.Config.MachineID != "" {
+		current.MachineID = req.Config.MachineID
 	}
-	if req.Config.Workspace != "" {
-		current.Workspace = req.Config.Workspace
+	if req.Config.MacMachineID != "" {
+		current.MacMachineID = req.Config.MacMachineID
 	}
 	if req.Config.Timeout > 0 {
 		current.Timeout = req.Config.Timeout
 	}
-	if req.Config.APIKey != "" {
-		current.APIKey = req.Config.APIKey
-	}
+	// Drop caches derived from the old credential.
 	modelCache = nil
+	client = nil
 }
 
 // ---------- models ----------
@@ -298,7 +335,8 @@ func modelRegistration() map[string]any {
 	return map[string]any{"Provider": pluginID, "Models": models}
 }
 
-// discoverModels asks the CLI for the account's model list, caching the result.
+// discoverModels asks the agent backend which models the account may run,
+// caching the result until the plugin is reconfigured.
 func discoverModels() []string {
 	mu.RLock()
 	cached := modelCache
@@ -307,22 +345,23 @@ func discoverModels() []string {
 		return cached
 	}
 
-	cfg := snapshot()
+	c := clientFor()
+	if c == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, cfg.Binary, "--list-models")
-	cmd.Env = commandEnv(cfg)
-	out, err := cmd.Output()
-	if err != nil {
-		// No CLI, or not logged in. Register nothing rather than advertising
-		// models this gateway cannot actually serve.
+	models, err := c.usableModels(ctx)
+	if err != nil || len(models) == 0 {
+		// No credential, or the backend refused. Register nothing rather than
+		// advertising models this gateway cannot actually serve.
 		return nil
 	}
 
-	ids := parseModelList(string(out))
-	if len(ids) == 0 {
-		return nil
+	ids := make([]string, 0, len(models))
+	for _, m := range models {
+		ids = append(ids, m.ModelID)
 	}
 	mu.Lock()
 	modelCache = ids
@@ -375,25 +414,6 @@ func homeDir() string {
 	return os.Getenv("HOME")
 }
 
-func commandEnv(cfg config) []string {
-	env := []string{"HOME=" + homeDir(), "PATH=" + pathEnv()}
-	if cfg.APIKey != "" {
-		env = append(env, "CURSOR_API_KEY="+cfg.APIKey)
-	}
-	return env
-}
-
-// pathEnv keeps the host's PATH so a cursor-agent installed under the service
-// account's own prefix stays reachable, and appends the usual system prefixes.
-func pathEnv() string {
-	base := os.Getenv("PATH")
-	extra := "/usr/local/bin:/usr/bin:/bin"
-	if base == "" {
-		return extra
-	}
-	return base + ":" + extra
-}
-
 // ---------- execution ----------
 
 type executorRequest struct {
@@ -432,20 +452,21 @@ func execute(body []byte, stream bool) []byte {
 		return errorEnvelope("invalid_request", "no prompt content in messages")
 	}
 
-	text, sessionID, err := runAgent(model, prompt)
+	res, err := runAgent(model, prompt, nil)
 	if err != nil {
 		return errorEnvelope("upstream_error", err.Error())
 	}
+	sessionID := newUUID()
 
 	if !stream {
 		return okEnvelope(map[string]any{
-			"Payload": completionJSON(model, sessionID, text),
+			"Payload": completionJSON(model, sessionID, res),
 			"Headers": map[string][]string{"content-type": {"application/json"}},
 		})
 	}
 	return okEnvelope(map[string]any{
 		"headers": map[string][]string{"content-type": {"text/event-stream"}},
-		"chunks":  streamChunks(model, sessionID, text),
+		"chunks":  streamChunks(model, sessionID, res),
 	})
 }
 
@@ -500,60 +521,35 @@ func contentText(raw json.RawMessage) string {
 	return b.String()
 }
 
-type agentResult struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype"`
-	IsError   bool   `json:"is_error"`
-	Result    string `json:"result"`
-	SessionID string `json:"session_id"`
-}
-
-func runAgent(model, prompt string) (string, string, error) {
+// runAgent executes one turn against the agent backend. Nothing is spawned:
+// this is an HTTP/2 request from this process.
+func runAgent(model, prompt string, onDelta func(string)) (runResult, error) {
+	c := clientFor()
+	if c == nil {
+		return runResult{}, fmt.Errorf("no access_token configured for %s", pluginID)
+	}
 	cfg := snapshot()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Timeout)*time.Second)
+	timeout := time.Duration(cfg.Timeout) * time.Second
+	if timeout <= 0 {
+		timeout = 600 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	args := []string{"-p", "--output-format", "json"}
-	if model != "" {
-		args = append(args, "--model", model)
-	}
-	if cfg.Mode != "" {
-		args = append(args, "--mode", cfg.Mode)
-	}
-	if cfg.Workspace != "" {
-		args = append(args, "--workspace", cfg.Workspace)
-	}
-
-	cmd := exec.CommandContext(ctx, cfg.Binary, args...)
-	cmd.Env = commandEnv(cfg)
-	cmd.Stdin = strings.NewReader(prompt)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
+	// modelByID reads the cached descriptor; populate it if this is a cold start.
+	if _, ok := c.modelByID(model); !ok {
+		if _, err := c.usableModels(ctx); err != nil {
+			return runResult{}, fmt.Errorf("list models: %w", err)
 		}
-		return "", "", fmt.Errorf("cursor-agent failed: %s", msg)
 	}
-
-	var res agentResult
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &res); err != nil {
-		return "", "", fmt.Errorf("cursor-agent returned unparseable output: %v", err)
-	}
-	if res.IsError {
-		return "", "", fmt.Errorf("cursor-agent reported an error: %s", res.Result)
-	}
-	return res.Result, res.SessionID, nil
+	return c.run(ctx, model, prompt, onDelta)
 }
 
 // ---------- OpenAI response shaping ----------
 
-// usage is reported as zero because the Cursor Agent CLI does not emit token
-// counts. Estimating them would put invented numbers into spend dashboards.
-func completionJSON(model, sessionID, text string) []byte {
+// completionJSON renders the finished turn. Token counts are the backend's own,
+// taken from the turnEnded frame, not estimated.
+func completionJSON(model, sessionID string, res runResult) []byte {
 	payload := map[string]any{
 		"id":      "chatcmpl-" + sessionID,
 		"object":  "chat.completion",
@@ -561,21 +557,25 @@ func completionJSON(model, sessionID, text string) []byte {
 		"model":   model,
 		"choices": []map[string]any{{
 			"index":         0,
-			"message":       map[string]string{"role": "assistant", "content": text},
+			"message":       map[string]string{"role": "assistant", "content": res.Text},
 			"finish_reason": "stop",
 		}},
-		"usage": map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+		"usage": map[string]int{
+			"prompt_tokens":     res.Usage.Input,
+			"completion_tokens": res.Usage.Output,
+			"total_tokens":      res.Usage.Input + res.Usage.Output,
+		},
 	}
 	raw, _ := json.Marshal(payload)
 	return raw
 }
 
-// streamChunks renders the completed answer as SSE. The plugin executor returns
-// its chunks in one batch, so this is a replay of a finished run rather than
-// token-by-token delivery from the model.
-func streamChunks(model, sessionID, text string) []map[string]any {
+// streamChunks renders the answer as SSE. The plugin executor interface returns
+// its chunks in one batch, so this is a replay of a finished run; the backend
+// itself does stream, and run() exposes those deltas via its callback.
+func streamChunks(model, sessionID string, res runResult) []map[string]any {
 	created := time.Now().Unix()
-	frame := func(delta map[string]any, finish any) []byte {
+	sseFrame := func(delta map[string]any, finish any) []byte {
 		payload := map[string]any{
 			"id":      "chatcmpl-" + sessionID,
 			"object":  "chat.completion.chunk",
@@ -591,9 +591,48 @@ func streamChunks(model, sessionID, text string) []map[string]any {
 		return []byte("data: " + string(raw) + "\n\n")
 	}
 	return []map[string]any{
-		{"Payload": frame(map[string]any{"role": "assistant"}, nil)},
-		{"Payload": frame(map[string]any{"content": text}, nil)},
-		{"Payload": frame(map[string]any{}, "stop")},
+		{"Payload": sseFrame(map[string]any{"role": "assistant"}, nil)},
+		{"Payload": sseFrame(map[string]any{"content": res.Text}, nil)},
+		{"Payload": sseFrame(map[string]any{}, "stop")},
 		{"Payload": []byte("data: [DONE]\n\n")},
 	}
+}
+
+// ---------- auth provider ----------
+//
+// The credential is configured rather than brokered: this plugin is handed a
+// Cursor session token via plugins.configs.cursor-agent.access_token. There is
+// no browser login to drive from here, so auth_provider is deliberately not
+// advertised and the host never offers a login button that could not work.
+//
+// The auth record below carries no secret. It exists so the host has something
+// to bind the provider to and so the account shows up in the management panel.
+
+func authRecord() map[string]any {
+	storage, _ := json.Marshal(map[string]string{"type": pluginID})
+	return map[string]any{
+		"Provider":    pluginID,
+		"ID":          pluginID,
+		"FileName":    pluginID + ".json",
+		"Label":       "Cursor",
+		"StorageJSON": storage,
+		"Metadata":    map[string]any{"type": pluginID},
+	}
+}
+
+func authParse(body []byte) []byte {
+	var req struct {
+		StorageJSON []byte `json:"StorageJSON"`
+		FileName    string `json:"FileName"`
+	}
+	_ = json.Unmarshal(body, &req)
+
+	var probe struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(req.StorageJSON, &probe)
+	if probe.Type != pluginID {
+		return okEnvelope(map[string]any{"Handled": false})
+	}
+	return okEnvelope(map[string]any{"Handled": true, "Auth": authRecord()})
 }

@@ -1,12 +1,14 @@
 # cliproxy-cursor-provider
 
 A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) plugin that exposes the models on a
-Cursor subscription through the Cursor Agent CLI, so they can be reached from any
-OpenAI-compatible client alongside your other providers.
+Cursor subscription to any OpenAI-compatible client, alongside your other providers.
 
 CLIProxyAPI has no built-in Cursor provider ([issue #1399](https://github.com/router-for-me/CLIProxyAPI/issues/1399)),
-and Cursor publishes no OpenAI-compatible inference endpoint of its own. This plugin bridges that
-gap by driving the `cursor-agent` CLI, which authenticates with your existing Cursor account.
+and Cursor publishes no OpenAI-compatible endpoint of its own. This plugin closes that gap by
+speaking Cursor's agent backend directly.
+
+**It is pure Go.** No CLI, no bundled runtime, no subprocess: serving a request is an HTTP/2 call
+from the plugin's own process. The wire contract is written up in [docs/protocol.md](docs/protocol.md).
 
 ## Requirements
 
@@ -15,9 +17,25 @@ gap by driving the `cursor-agent` CLI, which authenticates with your existing Cu
   curl -sD - -o /dev/null http://127.0.0.1:8317/v0/management/plugins | grep -i x-cpa-support-plugin
   # X-Cpa-Support-Plugin: 1
   ```
-- The [Cursor Agent CLI](https://cursor.com/docs/cli) installed and authenticated
-  (`cursor-agent login`, or a `CURSOR_API_KEY`).
-- A Cursor plan. Usage is drawn from your plan's included pools, not billed as a separate API.
+- A Cursor plan, and a session token from it (below). Usage is drawn from your plan's included
+  pools, not billed as a separate API.
+
+## Getting a token
+
+The credential is the session JWT that Cursor itself uses. On a machine where you are signed in to
+Cursor:
+
+```bash
+# macOS
+DB="$HOME/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
+sqlite3 "$DB" "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken';"
+
+# the two ids that feed the request checksum
+python3 -c "import json,os;d=json.load(open(os.path.expanduser('~/Library/Application Support/Cursor/User/globalStorage/storage.json')));print(d['telemetry.machineId']);print(d['telemetry.macMachineId'])"
+```
+
+It is a WorkOS session token valid roughly 60 days. Treat it as a password: it grants full use of
+the account's model quota.
 
 ## Install
 
@@ -41,11 +59,10 @@ plugins:
     cursor-agent:
       enabled: true
       priority: 1
-      binary: "cursor-agent"   # path to the CLI
-      mode: "ask"              # ask | plan | agent
-      workspace: ""            # optional working directory
+      access_token: "eyJ..."     # required
+      machine_id: ""             # telemetry.machineId
+      mac_machine_id: ""         # telemetry.macMachineId
       timeout_seconds: 600
-      api_key: ""              # optional; empty uses the CLI's own login
 ```
 
 Restart the proxy and confirm registration:
@@ -59,37 +76,38 @@ curl -s http://127.0.0.1:8317/v0/management/plugins \
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `binary` | `cursor-agent` | Path to the Cursor Agent CLI. |
-| `mode` | `ask` | Agent mode. `ask` and `plan` are read-only; `agent` can edit files. |
-| `workspace` | *(empty)* | Directory the agent runs in. |
+| `access_token` | *(none)* | Cursor session token. Without it the plugin registers no models. |
+| `machine_id` | *(empty)* | `telemetry.machineId`; feeds the request checksum. |
+| `mac_machine_id` | *(empty)* | `telemetry.macMachineId`. |
 | `timeout_seconds` | `600` | Per-request timeout. |
-| `api_key` | *(empty)* | Sets `CURSOR_API_KEY`. Leave empty to use the CLI's stored login. |
-
-`mode` defaults to `ask` on purpose. `agent` mode lets the model edit files on the machine running
-the proxy, which is rarely what you want from a shared gateway.
 
 ## Models
 
-The model list is discovered at load time from `cursor-agent --list-models` and cached until the
-plugin is reconfigured. If the CLI is missing or not logged in, **the plugin registers no models at
-all** rather than advertising names the gateway would then fail to serve.
+The model list is fetched at load time from the backend's own `GetUsableModels` (204 models on a
+current Ultra plan) and cached until the plugin is reconfigured. If no token is set or the backend
+refuses, **the plugin registers no models at all** rather than advertising names the gateway would
+then fail to serve.
+
+## Token accounting
+
+Token counts are the backend's own, read from the `turnEnded` frame that closes each turn, and
+reported as `prompt_tokens` / `completion_tokens` / `total_tokens`. They are not estimated. Cache
+read/write and reasoning counts are available on the wire and are not currently surfaced through
+the OpenAI shape, which has nowhere to put them.
 
 ## Limitations
 
-These are properties of the Cursor Agent CLI, not bugs in the plugin, but you should know them
-before pointing production traffic at it.
-
-- **No token counts.** The CLI's JSON output reports `duration_ms` and `duration_api_ms` but no
-  token usage. Usage is therefore reported as zero rather than estimated, so request counts,
-  latency, model and success/failure are accurate in downstream dashboards while token totals are
-  absent. Inventing numbers for a spend dashboard would be worse than a gap.
-- **Streaming is replayed, not live.** The plugin executor interface returns its chunks in one
-  batch, so a `stream: true` request runs to completion and is then re-emitted as SSE. The response
-  is correct; the timing is not incremental.
-- **No tool calling.** OpenAI-style `tools` / `tool_choice` are not forwarded. The CLI runs its own
-  agent loop with its own tools.
-- **Conversations are flattened.** The CLI takes a single prompt, so a `messages` array is collapsed
-  into one prompt string rather than replayed as a multi-turn exchange.
+- **Streaming is replayed, not live.** The backend streams token by token, and the client exposes
+  those deltas, but CLIProxyAPI's plugin executor interface returns its chunks in one batch, so a
+  `stream: true` request runs to completion and is then re-emitted as SSE. The response is correct;
+  the timing is not incremental. This is a host interface limit, not a protocol one.
+- **No tool calling.** OpenAI-style `tools` / `tool_choice` are not forwarded. The backend runs its
+  own agent loop and asks the *client* to execute tools; this plugin never answers those requests,
+  so nothing is executed on the machine serving the gateway.
+- **Conversations are flattened.** A `messages` array is collapsed into a single prompt rather than
+  replayed as a multi-turn exchange.
+- **The credential expires.** The session token is valid about 60 days and is not auto-refreshed
+  yet; a refresh token exists on the wire and rotation is not implemented.
 
 ## Building
 
@@ -97,6 +115,13 @@ Requires Go with CGO enabled. The host and plugin must target the same OS and ar
 
 ```bash
 make build            # builds bin/cursor-agent.<ext> for the host platform
+```
+
+There is a live end-to-end test that runs a real turn and asserts real token counts. It is skipped
+unless a credential is supplied:
+
+```bash
+CURSOR_ACCESS_TOKEN=... CURSOR_MACHINE_ID=... CURSOR_MAC_MACHINE_ID=... go test -run TestLive -v
 ```
 
 Cross-building for Linux from another platform is easiest in Docker:
@@ -108,7 +133,11 @@ docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=1 golang:1.26 \
 
 ## Compatibility
 
-Built against the CLIProxyAPI plugin C ABI version 1 and verified against CLIProxyAPI v7.2.136.
+Built against the CLIProxyAPI plugin C ABI version 1, verified against CLIProxyAPI v7.2.136, and
+against Cursor's agent backend as of Cursor 3.16.29 (2026-08-20).
+
+This talks to an interface Cursor does not document or support. It can change without notice. See
+[docs/protocol.md](docs/protocol.md) for what was verified and how to re-derive it.
 
 ## License
 

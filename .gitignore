@@ -3,3 +3,4 @@ bin/
 *.dylib
 *.dll
 *.h
+/cliproxy-cursor-provider
