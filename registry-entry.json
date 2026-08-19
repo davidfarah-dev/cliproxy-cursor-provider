@@ -1,0 +1,10 @@
+{
+  "id": "cursor-agent",
+  "name": "Cursor Agent Provider",
+  "description": "Exposes the models on a Cursor subscription through the Cursor Agent CLI.",
+  "author": "Cotal-AI",
+  "repository": "https://github.com/Cotal-AI/cliproxy-cursor-provider",
+  "homepage": "https://github.com/Cotal-AI/cliproxy-cursor-provider",
+  "license": "MIT",
+  "tags": ["provider"]
+}
