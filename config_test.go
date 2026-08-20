@@ -80,30 +80,27 @@ func TestTimeoutDefault(t *testing.T) {
 	}
 }
 
-// Aliases are how a Cursor account joins another provider's routing pool for
-// the same model id.
+// Explicit aliases remain available for exceptional renames, while ordinary
+// reasoning variants are discovered automatically from Cursor's catalog.
 func TestConfigAliases(t *testing.T) {
 	t.Cleanup(func() { current = config{} })
 
 	if err := applyConfig(reconfigureBody(
-		"model_aliases: \"grok-4.6=cursor-grok-4.5-high, claude-opus-5=claude-opus-5-thinking-high\"\n",
+		"model_aliases: \"legacy-opus=claude-opus-5-thinking-high\"\n",
 	)); err != nil {
 		t.Fatalf("applyConfig: %v", err)
 	}
 
 	got := snapshot().aliases()
-	if got["grok-4.6"] != "cursor-grok-4.5-high" {
-		t.Errorf("grok-4.6 -> %q", got["grok-4.6"])
+	if got["legacy-opus"] != "claude-opus-5-thinking-high" {
+		t.Errorf("legacy-opus -> %q", got["legacy-opus"])
 	}
-	if got["claude-opus-5"] != "claude-opus-5-thinking-high" {
-		t.Errorf("claude-opus-5 -> %q", got["claude-opus-5"])
+	models := []cursorModel{{ModelID: "claude-opus-5-thinking-high"}}
+	if got := resolveModel(models, "legacy-opus", "high"); got != "claude-opus-5-thinking-high" {
+		t.Errorf("resolveModel(alias) = %q", got)
 	}
-	if resolveModel("grok-4.6") != "cursor-grok-4.5-high" {
-		t.Error("resolveModel did not follow the alias")
-	}
-	// An id that is not an alias must pass through untouched.
-	if resolveModel("composer-2.5") != "composer-2.5" {
-		t.Error("resolveModel rewrote a non-alias id")
+	if got := resolveModel(models, "composer-2.5", "high"); got != "composer-2.5" {
+		t.Errorf("resolveModel(non-alias) = %q", got)
 	}
 }
 

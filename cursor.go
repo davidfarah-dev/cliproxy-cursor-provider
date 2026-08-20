@@ -126,23 +126,26 @@ func (c *cursorClient) models(ctx context.Context) ([]cursorModel, error) {
 	return out.Models, nil
 }
 
-// modelFor resolves a model id, display id, or alias to the server's descriptor.
-func (c *cursorClient) modelFor(ctx context.Context, id string) (cursorModel, error) {
+// modelFor resolves a client-visible model and reasoning level to the server's
+// descriptor. Cursor encodes reasoning as model-id suffixes, while callers send
+// it as reasoning_effort on one canonical model id.
+func (c *cursorClient) modelFor(ctx context.Context, id, effort string) (cursorModel, error) {
 	models, err := c.models(ctx)
 	if err != nil {
 		return cursorModel{}, fmt.Errorf("list models: %w", err)
 	}
+	target := resolveModel(models, id, effort)
 	for _, m := range models {
-		if m.ModelID == id || m.DisplayModelID == id {
+		if m.ModelID == target || m.DisplayModelID == target {
 			return m, nil
 		}
 		for _, alias := range m.Aliases {
-			if alias == id {
+			if alias == target {
 				return m, nil
 			}
 		}
 	}
-	return cursorModel{}, fmt.Errorf("unknown model %q", id)
+	return cursorModel{}, fmt.Errorf("unknown model %q at reasoning effort %q", id, effort)
 }
 
 // run executes one turn and returns the assistant's answer with its token usage.
@@ -150,10 +153,10 @@ func (c *cursorClient) modelFor(ctx context.Context, id string) (cursorModel, er
 // The stream is bidirectional because the server may ask the client to execute
 // tools. Those requests are ignored, so nothing is ever run on the host serving
 // the gateway.
-func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult, error) {
+func (c *cursorClient) run(ctx context.Context, model, effort, prompt string) (runResult, error) {
 	var res runResult
 
-	details, err := c.modelFor(ctx, model)
+	details, err := c.modelFor(ctx, model, effort)
 	if err != nil {
 		return res, err
 	}

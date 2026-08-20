@@ -63,7 +63,7 @@ const (
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.2.0"
+	version  = "0.3.0"
 	author   = "Cotal-AI"
 	repoURL  = "https://github.com/Cotal-AI/cliproxy-cursor-provider"
 

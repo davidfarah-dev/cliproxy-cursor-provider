@@ -81,18 +81,23 @@ so a quota page built on it looks healthy and tells you nothing.
 ## Sharing a model id with another provider
 
 CLIProxyAPI pools every credential that can serve a model id and moves to the next one when a
-credential is spent or rate limited. Cursor names its models differently from the providers it
-resells, so the ids do not line up on their own. `model_aliases` registers this account under
-the id another provider already serves:
+credential is spent or rate limited. The plugin folds Cursor's effort-specific ids onto their
+canonical family automatically: `claude-opus-5-thinking-high` joins `opus-5`,
+`gemini-3.7-flash-medium` joins `gemini-3.7-flash`, and `cursor-grok-4.6-xhigh` joins `grok-4.6`.
+
+A request for `opus-5` can therefore be served by a Claude credential or by Cursor. The
+request's `reasoning_effort` selects Cursor's concrete variant. If one credential is exhausted,
+the gateway can move to the other without a client-visible model change.
+
+`model_aliases` remains available for exceptional renames that cannot be derived from the catalog:
 
 ```yaml
     cursor:
-      model_aliases: "grok-4.6=cursor-grok-4.5-high, claude-opus-5=claude-opus-5-thinking-high"
+      model_aliases: "legacy-opus=claude-opus-5-thinking-high"
 ```
 
-A request for `grok-4.6` can then be served by your xAI credential or by Cursor, and when one is
-exhausted the other takes it with no client change. An alias is only advertised when the account
-actually has the model behind it, and the reply names the id the client asked for.
+An alias is advertised only when the account actually has the target model, and replies retain the
+client-visible id.
 
 ## Configuration
 
@@ -102,6 +107,7 @@ actually has the model behind it, and the reply names the id the client asked fo
 | `machine_id` | *(empty)* | `telemetry.machineId`; feeds the request checksum. |
 | `mac_machine_id` | *(empty)* | `telemetry.macMachineId`. |
 | `timeout_seconds` | `600` | Per-request timeout. |
+| `model_aliases` | *(none)* | Exceptional `alias=cursor-model` pairs; normal effort aliases are automatic. |
 
 The host delivers this block to the plugin as YAML, not as JSON. A plugin that reads it as a
 JSON object silently runs with no credential: it registers no models and refuses every request.
@@ -114,9 +120,11 @@ Each signed-in account contributes its own catalog, fetched from the backend's o
 refuses, **that account registers no models at all** rather than advertising names the gateway
 would then fail to serve.
 
-Cursor enumerates each reasoning effort and speed combination as its own model id, which is why
-the list is long: `claude-opus-5-low`, `claude-opus-5-thinking-high`, `claude-opus-5-medium-fast`
-and so on are separate entries in Cursor's own catalog, not something this plugin generates.
+Cursor enumerates each reasoning effort and speed combination as its own model id. The plugin does
+not publish those combinations separately. It publishes one canonical family id with the supported
+reasoning levels and maps each request onto the matching Cursor variant. For example, the Cursor
+entries `gemini-3.7-flash-low`, `-medium`, and `-high` appear to clients as one
+`gemini-3.7-flash` model.
 
 ## Token accounting
 
@@ -131,12 +139,12 @@ out.
 When the backend streams reasoning, it is forwarded as `reasoning_content` on the message and as a
 `reasoning_content` delta in the stream, ahead of the answer it explains.
 
-Reasoning is emitted per request, not per model, and nothing has to be enabled to get it. There is
-no switch: the `thinking_details` field on the model descriptor is an empty message that Cursor's
-own client never sets. The model decides, and it decides on difficulty, so a `-thinking-` model id
-answering an easy question returns no reasoning at all and `reasoning_tokens: 0`. Measured on the
-same build, `gpt-5.6-sol-high` produced 87 thinking deltas and 98 reasoning tokens on a hard
-arithmetic problem, and zero on a riddle. If you are testing this path, ask something hard.
+Clients select reasoning with the standard `reasoning_effort` request field on the canonical model
+id. Cursor expresses the same choice as a model-id suffix, so the plugin translates the field before
+calling its backend. A model may still produce no visible reasoning for an easy question; the
+backend decides how much work the selected tier actually needs. Measured on the same build,
+`gpt-5.6-sol` at high effort produced 87 thinking deltas and 98 reasoning tokens on a hard arithmetic
+problem, and zero on a riddle. If you are testing this path, ask something hard.
 
 ## How requests are served, and why that matters for accounting
 
@@ -197,7 +205,7 @@ docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=1 golang:1.26 \
 
 ## Compatibility
 
-Built against the CLIProxyAPI plugin C ABI version 1, verified against CLIProxyAPI v7.2.136, and
+Built against the CLIProxyAPI plugin C ABI version 1, verified against CLIProxyAPI v7.2.137, and
 against Cursor's agent backend as of Cursor 3.16.29 (2026-08-20).
 
 This talks to an interface Cursor does not document or support. It can change without notice. See

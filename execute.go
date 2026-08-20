@@ -9,8 +9,9 @@ import (
 
 // chatRequest is the subset of the chat-completions body this plugin honours.
 type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
+	Model           string        `json:"model"`
+	ReasoningEffort string        `json:"reasoning_effort"`
+	Messages        []chatMessage `json:"messages"`
 }
 
 type chatMessage struct {
@@ -38,7 +39,7 @@ func runChat(stored storedAuth, chat chatRequest, requestedModel string) (string
 	ctx, cancel := requestContext(snapshot().timeout())
 	defer cancel()
 
-	res, err := clientFor(stored).run(ctx, resolveModel(requested), prompt)
+	res, err := clientFor(stored).run(ctx, requested, chat.ReasoningEffort, prompt)
 	if err != nil {
 		return "", "", runResult{}, err
 	}

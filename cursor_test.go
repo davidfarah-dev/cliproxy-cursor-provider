@@ -59,7 +59,7 @@ func TestRunAssemblesACompletedTurn(t *testing.T) {
 	))
 	defer done()
 
-	res, err := c.run(context.Background(), "test-model", "hi")
+	res, err := c.run(context.Background(), "test-model", "", "hi")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestRunRefusesATurnThatNeverEnded(t *testing.T) {
 	))
 	defer done()
 
-	res, err := c.run(context.Background(), "test-model", "hi")
+	res, err := c.run(context.Background(), "test-model", "", "hi")
 	if err == nil {
 		t.Fatalf("run returned a partial answer as success: %q", res.Text)
 	}
@@ -104,7 +104,7 @@ func TestRunRefusesATruncatedStream(t *testing.T) {
 	))
 	defer done()
 
-	if _, err := c.run(context.Background(), "test-model", "hi"); err == nil {
+	if _, err := c.run(context.Background(), "test-model", "", "hi"); err == nil {
 		t.Fatal("a stream that ended mid-answer was reported as success")
 	} else if !strings.Contains(err.Error(), "without closing the turn") {
 		t.Errorf("unexpected error: %v", err)
@@ -118,7 +118,7 @@ func TestRunSurfacesAnErrorFrame(t *testing.T) {
 	))
 	defer done()
 
-	_, err := c.run(context.Background(), "test-model", "hi")
+	_, err := c.run(context.Background(), "test-model", "", "hi")
 	if err == nil {
 		t.Fatal("an error frame was swallowed")
 	}
@@ -138,7 +138,7 @@ func TestRunIgnoresUnknownFrames(t *testing.T) {
 	))
 	defer done()
 
-	res, err := c.run(context.Background(), "test-model", "hi")
+	res, err := c.run(context.Background(), "test-model", "", "hi")
 	if err != nil {
 		t.Fatalf("an unknown frame broke the turn: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestRequestHeaders(t *testing.T) {
 	}))
 	defer done()
 
-	if _, err := c.run(context.Background(), "test-model", "hi"); err != nil {
+	if _, err := c.run(context.Background(), "test-model", "", "hi"); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if got.Get("authorization") != "bearer test-token" {
@@ -200,7 +200,7 @@ func TestTokenIsNotInTheURL(t *testing.T) {
 	}))
 	defer done()
 
-	if _, err := c.run(context.Background(), "test-model", "hi"); err != nil {
+	if _, err := c.run(context.Background(), "test-model", "", "hi"); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if strings.Contains(gotURL, "test-token") {
@@ -217,7 +217,7 @@ func TestUpstreamErrorDoesNotLeakTheToken(t *testing.T) {
 	}))
 	defer done()
 
-	_, err := c.run(context.Background(), "test-model", "hi")
+	_, err := c.run(context.Background(), "test-model", "", "hi")
 	if err == nil {
 		t.Fatal("an HTTP 401 was reported as success")
 	}
