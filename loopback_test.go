@@ -149,9 +149,22 @@ func TestUsageHandleDecodesTheShapeTheHostSends(t *testing.T) {
 	}
 	recordUsage(body)
 
+	// A usage plugin is a global sink, so records for every other provider the
+	// gateway serves arrive here too. Counting those would put four other
+	// providers' models on a page that speaks for one Cursor account.
+	foreign, err := json.Marshal(pluginapi.UsageRecord{
+		Provider: "openai-compatible-zai",
+		Model:    "glm-5.3",
+		Detail:   pluginapi.UsageDetail{InputTokens: 999999, OutputTokens: 999999},
+	})
+	if err != nil {
+		t.Fatalf("marshal foreign record: %v", err)
+	}
+	recordUsage(foreign)
+
 	observed := gatewayUsage()
 	if len(observed) != 1 {
-		t.Fatalf("gatewayUsage recorded %d models; want 1", len(observed))
+		t.Fatalf("gatewayUsage recorded %d models; want only this plugin's: %+v", len(observed), observed)
 	}
 	if observed[0].Model != "composer-2.5" {
 		t.Errorf("model = %q", observed[0].Model)

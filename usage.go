@@ -50,6 +50,12 @@ func recordUsage(body []byte) {
 	if err := json.Unmarshal(body, &record); err != nil {
 		return
 	}
+	// A usage plugin is a global sink: it receives every record the gateway
+	// publishes, for every provider it serves. This page speaks for one
+	// account's Cursor traffic, so anything else is somebody else's number.
+	if record.Provider != pluginID {
+		return
+	}
 	if record.Model == "" {
 		return
 	}
