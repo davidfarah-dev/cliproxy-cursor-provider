@@ -17,29 +17,7 @@ from the plugin's own process. The wire contract is written up in [docs/protocol
   curl -sD - -o /dev/null http://127.0.0.1:8317/v0/management/plugins | grep -i x-cpa-support-plugin
   # X-Cpa-Support-Plugin: 1
   ```
-- A Cursor plan, and a session token from it (below). Usage is drawn from your plan's included
-  pools, not billed as a separate API.
-
-## Getting a token
-
-The credential is the session JWT that Cursor itself uses. On a machine where you are signed in to
-Cursor:
-
-```bash
-# macOS
-DB="$HOME/Library/Application Support/Cursor/User/globalStorage/state.vscdb"
-sqlite3 "$DB" "SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken';"
-
-# the two ids that feed the request checksum
-python3 -c "import json,os;d=json.load(open(os.path.expanduser('~/Library/Application Support/Cursor/User/globalStorage/storage.json')));print(d['telemetry.machineId']);print(d['telemetry.macMachineId'])"
-```
-
-It is a WorkOS session token valid roughly 60 days. Treat it as a password: it grants full use of
-the account's model quota.
-
-Cursor publishes no OAuth flow a third party can drive, so this plugin does not declare the host's
-`auth_provider` capability and the management panel shows no login button for it. The token is
-configured, not brokered.
+- A Cursor plan. Usage is drawn from your plan's included pools, not billed as a separate API.
 
 ## Install
 
@@ -53,7 +31,7 @@ plugins/cursor.dylib    # macOS
 plugins/cursor.dll      # Windows
 ```
 
-Then enable it in `config.yaml`:
+Enable it in `config.yaml`:
 
 ```yaml
 plugins:
@@ -63,26 +41,52 @@ plugins:
     cursor:
       enabled: true
       priority: 1
-      access_token: "eyJ..."     # required
-      machine_id: ""             # telemetry.machineId
-      mac_machine_id: ""         # telemetry.macMachineId
-      timeout_seconds: 600
 ```
 
-CLIProxyAPI builds one client per auth entry, and a provider with no entry
-registers no models however well it is configured. This plugin's credential lives in
-`config.yaml`, so its auth entry is just a marker naming the provider. Create it once:
+Restart the proxy, open the management panel, and sign in to Cursor from the plugin's entry.
+The browser flow is Cursor's own; when it completes, the account's models are registered and
+you can use them immediately. Nothing has to be copied out of a Cursor install.
+
+## Signing in without a browser
+
+For a headless install that cannot run the login, supply a session token instead. Create a
+marker auth file naming the provider, and put the credential in config:
 
 ```bash
-echo '{"type":"cursor"}' > auths/cursor.json    # path from auth-dir in config.yaml
+echo '{"type":"cursor"}' > auths/cursor.json     # path from auth-dir in config.yaml
 ```
 
-Restart the proxy and confirm registration:
-
-```bash
-curl -s http://127.0.0.1:8317/v0/management/plugins \
-  -H "Authorization: Bearer $MANAGEMENT_KEY" | jq '.plugins[] | select(.id=="cursor")'
+```yaml
+    cursor:
+      enabled: true
+      priority: 1
+      access_token: "eyJ..."     # cursorAuth/accessToken from Cursor's state.vscdb
 ```
+
+A configured token cannot be refreshed, so it expires after about 60 days. A token obtained by
+signing in carries a refresh token and is renewed automatically.
+
+## Quota
+
+The panel gains a **Cursor Quota** page: plan and subscription state, this month's counters with
+their limits, and what this gateway itself has sent. An uncapped axis is shown as uncapped rather
+than as a limit of zero.
+
+## Sharing a model id with another provider
+
+CLIProxyAPI pools every credential that can serve a model id and moves to the next one when a
+credential is spent or rate limited. Cursor names its models differently from the providers it
+resells, so the ids do not line up on their own. `model_aliases` registers this account under
+the id another provider already serves:
+
+```yaml
+    cursor:
+      model_aliases: "grok-4.6=cursor-grok-4.5-high, claude-opus-5=claude-opus-5-thinking-high"
+```
+
+A request for `grok-4.6` can then be served by your xAI credential or by Cursor, and when one is
+exhausted the other takes it with no client change. An alias is only advertised when the account
+actually has the model behind it, and the reply names the id the client asked for.
 
 ## Configuration
 
@@ -99,10 +103,14 @@ JSON object silently runs with no credential: it registers no models and refuses
 
 ## Models
 
-The model list is fetched at load time from the backend's own `GetUsableModels` (204 models on a
-current Ultra plan) and cached until the plugin is reconfigured. If no token is set or the backend
-refuses, **the plugin registers no models at all** rather than advertising names the gateway would
-then fail to serve.
+Each signed-in account contributes its own catalog, fetched from the backend's own
+`GetUsableModels` (204 models on a current Ultra plan). If a credential is absent or the backend
+refuses, **that account registers no models at all** rather than advertising names the gateway
+would then fail to serve.
+
+Cursor enumerates each reasoning effort and speed combination as its own model id, which is why
+the list is long: `claude-opus-5-low`, `claude-opus-5-thinking-high`, `claude-opus-5-medium-fast`
+and so on are separate entries in Cursor's own catalog, not something this plugin generates.
 
 ## Token accounting
 
@@ -122,8 +130,8 @@ the OpenAI shape, which has nowhere to put them.
   so nothing is executed on the machine serving the gateway.
 - **Conversations are flattened.** A `messages` array is collapsed into a single prompt rather than
   replayed as a multi-turn exchange.
-- **The credential expires.** The session token is valid about 60 days and is not auto-refreshed
-  yet; a refresh token exists on the wire and rotation is not implemented.
+- **Configured tokens do not refresh.** A token supplied through `access_token` expires after
+  about 60 days. Signing in from the panel yields a refresh token and is renewed automatically.
 
 ## Building
 
