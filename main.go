@@ -1,10 +1,10 @@
-// Command cursor is a CLIProxyAPI standard dynamic-library plugin that exposes
-// the models on a Cursor subscription to any OpenAI-compatible client.
+// Command cursor is a CLIProxyAPI plugin that exposes the models on a Cursor
+// subscription to any OpenAI-compatible client.
 //
-// It speaks Cursor's agent backend directly over HTTP/2 (see docs/protocol.md):
-// no CLI, no bundled runtime, nothing spawned to serve a request. It declares
-// two capabilities: model_registrar, to publish the account's model list, and
-// executor, to run chat-completions requests.
+// It speaks Cursor's own backends directly over HTTP/2 (see docs/protocol.md):
+// no CLI, no bundled runtime, nothing spawned to serve a request. Sign in from
+// the management panel and the account's models appear alongside every other
+// provider.
 package main
 
 /*
@@ -50,31 +50,22 @@ static void store_host_api(const cliproxy_host_api* host) {
 import "C"
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"strings"
-	"sync"
+	"net/http"
 	"time"
 	"unsafe"
 
-	"gopkg.in/yaml.v3"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
 const (
-	abiVersion uint32 = 1
-
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.1.0"
+	version  = "0.2.0"
 	author   = "Cotal-AI"
 	repoURL  = "https://github.com/Cotal-AI/cliproxy-cursor-provider"
-
-	// defaultTimeout bounds one turn. Agent turns are long; this is not a
-	// connect timeout.
-	defaultTimeout = 600 * time.Second
 
 	// logoDataURI is inlined so the management panel can render the plugin icon
 	// without reaching out to a third-party host.
@@ -85,7 +76,6 @@ func main() {}
 
 // ---------- envelope ----------
 
-// envelope is the host's reply wrapper for every plugin call.
 type envelope struct {
 	OK     bool            `json:"ok"`
 	Result json.RawMessage `json:"result,omitempty"`
@@ -111,90 +101,6 @@ func errorEnvelope(code, message string) []byte {
 	return raw
 }
 
-// ---------- configuration ----------
-
-// config holds the plugin-owned fields from plugins.configs.cursor. The host
-// hands them over as YAML, so the tags are yaml tags.
-type config struct {
-	// AccessToken is the Cursor session JWT. On a workstation it is the value of
-	// cursorAuth/accessToken in Cursor's state.vscdb; on a server it is copied
-	// there once. See docs/protocol.md.
-	AccessToken string `yaml:"access_token"`
-	// MachineID and MacMachineID are Cursor's telemetry ids, which feed the
-	// request checksum.
-	MachineID    string `yaml:"machine_id"`
-	MacMachineID string `yaml:"mac_machine_id"`
-	Timeout      int    `yaml:"timeout_seconds"`
-}
-
-// timeout is the configured per-turn bound, or the default when unset.
-func (c config) timeout() time.Duration {
-	if c.Timeout <= 0 {
-		return defaultTimeout
-	}
-	return time.Duration(c.Timeout) * time.Second
-}
-
-var (
-	mu      sync.RWMutex
-	current config
-	client  *cursorClient
-)
-
-func snapshot() config {
-	mu.RLock()
-	defer mu.RUnlock()
-	return current
-}
-
-// clientFor returns a client bound to the current config, rebuilding it when the
-// credential changes. It returns nil when no token is configured; the callers
-// then register no models and refuse to execute, rather than guessing.
-func clientFor() *cursorClient {
-	cfg := snapshot()
-	if cfg.AccessToken == "" {
-		return nil
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if client == nil || client.token != cfg.AccessToken {
-		client = newCursorClient(cfg.AccessToken, cfg.MachineID, cfg.MacMachineID, cfg.timeout())
-	}
-	return client
-}
-
-// applyConfig adopts the settings the host sends with plugin.reconfigure.
-//
-// The host does not send a JSON object. It sends the plugin's own YAML block
-// from config.yaml, base64-encoded, under config_yaml; a []byte field decodes
-// that base64 for us. Reading it any other way leaves the plugin with no
-// credential and no models, which is exactly what it did until this was
-// measured against a running host.
-func applyConfig(body []byte) error {
-	var req struct {
-		ConfigYAML []byte `json:"config_yaml"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return fmt.Errorf("decode reconfigure request: %w", err)
-	}
-	if len(req.ConfigYAML) == 0 {
-		return errors.New("reconfigure carried no config_yaml")
-	}
-
-	var cfg config
-	if err := yaml.Unmarshal(req.ConfigYAML, &cfg); err != nil {
-		return fmt.Errorf("parse plugin config: %w", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	current = cfg
-	// Drop the client, and with it the model cache derived from the old
-	// credential.
-	client = nil
-	return nil
-}
-
 // ---------- C ABI ----------
 
 //export cliproxy_plugin_init
@@ -203,7 +109,7 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_a
 		return 1
 	}
 	C.store_host_api(host)
-	plugin.abi_version = C.uint32_t(abiVersion)
+	plugin.abi_version = C.uint32_t(pluginabi.ABIVersion)
 	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	plugin.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
 	plugin.shutdown = C.cliproxy_plugin_shutdown_fn(C.cliproxyPluginShutdown)
@@ -256,41 +162,58 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 
 func handleMethod(method string, body []byte) []byte {
 	switch method {
-	case "plugin.register":
+	case pluginabi.MethodPluginRegister:
 		return okEnvelope(registration())
-	case "plugin.reconfigure":
+	case pluginabi.MethodPluginReconfigure:
 		if err := applyConfig(body); err != nil {
 			return errorEnvelope("invalid_config", err.Error())
 		}
 		return okEnvelope(registration())
-	case "plugin.shutdown":
+	case pluginabi.MethodPluginShutdown:
 		return okEnvelope(map[string]any{})
 
-	case "model.register":
-		return okEnvelope(modelRegistration())
+	// Models. model.register publishes what a configured token can see;
+	// model.for_auth publishes what one signed-in account can see, which is the
+	// path that matters once someone has logged in.
+	case pluginabi.MethodModelRegister:
+		return okEnvelope(pluginapi.ModelRegistrationResponse{Provider: pluginID, Models: configuredModels()})
+	case pluginabi.MethodModelStatic, pluginabi.MethodModelForAuth:
+		return modelsForAuth(body)
 
-	case "auth.identifier":
+	// Auth provider, including the browser login flow.
+	case pluginabi.MethodAuthIdentifier:
 		return okEnvelope(map[string]string{"identifier": pluginID})
-	case "auth.parse":
+	case pluginabi.MethodAuthParse:
 		return authParse(body)
-	case "auth.refresh":
-		// The session token is supplied by configuration, so there is nothing
-		// for the host to rotate.
-		return okEnvelope(map[string]any{
-			"Auth":             authRecord(),
-			"NextRefreshAfter": time.Now().Add(24 * time.Hour).UTC(),
-		})
+	case pluginabi.MethodAuthLoginStart:
+		return authLoginStart()
+	case pluginabi.MethodAuthLoginPoll:
+		return authLoginPoll(body)
+	case pluginabi.MethodAuthRefresh:
+		return authRefresh(body)
 
-	case "executor.identifier":
+	// Executor.
+	case pluginabi.MethodExecutorIdentifier:
 		return okEnvelope(map[string]string{"identifier": pluginID})
-	case "executor.execute":
+	case pluginabi.MethodExecutorExecute:
 		return execute(body, false)
-	case "executor.execute_stream":
+	case pluginabi.MethodExecutorExecuteStream:
 		return execute(body, true)
-	case "executor.count_tokens":
+	case pluginabi.MethodExecutorCountTokens:
 		// The backend reports counts only when a turn ends, so there is no
 		// pre-flight estimate to give. Refuse to invent one.
-		return okEnvelope(map[string]any{"Payload": []byte(`{"total_tokens":0}`)})
+		return okEnvelope(pluginapi.ExecutorResponse{Payload: []byte(`{"total_tokens":0}`)})
+
+	// Usage observation.
+	case pluginabi.MethodUsageHandle:
+		recordUsage(body)
+		return okEnvelope(map[string]any{})
+
+	// Management API: the quota view.
+	case pluginabi.MethodManagementRegister:
+		return okEnvelope(managementRegistration())
+	case pluginabi.MethodManagementHandle:
+		return managementHandle(body)
 
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method)
@@ -299,285 +222,180 @@ func handleMethod(method string, body []byte) []byte {
 
 func registration() map[string]any {
 	return map[string]any{
-		"schema_version": 1,
-		"metadata": map[string]any{
-			"Name":             pluginID,
-			"Version":          version,
-			"Author":           author,
-			"GitHubRepository": repoURL,
-			"Logo":             logoDataURI,
-			"ConfigFields": []map[string]any{
-				{"Name": "access_token", "Type": "string", "Secret": true, "Description": "Cursor session token (cursorAuth/accessToken from Cursor's state.vscdb)."},
-				{"Name": "machine_id", "Type": "string", "Description": "telemetry.machineId from Cursor's storage.json. Used for the request checksum."},
-				{"Name": "mac_machine_id", "Type": "string", "Description": "telemetry.macMachineId from Cursor's storage.json."},
-				{"Name": "timeout_seconds", "Type": "int", "Description": "Per-request timeout in seconds."},
+		"schema_version": pluginabi.SchemaVersion,
+		"metadata": pluginapi.Metadata{
+			Name:             pluginID,
+			Version:          version,
+			Author:           author,
+			GitHubRepository: repoURL,
+			Logo:             logoDataURI,
+			ConfigFields: []pluginapi.ConfigField{
+				{Name: "access_token", Type: pluginapi.ConfigFieldTypeString, Description: "Optional. A Cursor session token for headless setups. Leave empty and sign in from this panel instead."},
+				{Name: "machine_id", Type: pluginapi.ConfigFieldTypeString, Description: "Optional device id paired with access_token. Signing in mints one automatically."},
+				{Name: "mac_machine_id", Type: pluginapi.ConfigFieldTypeString, Description: "Optional second device id paired with access_token."},
+				{Name: "timeout_seconds", Type: pluginapi.ConfigFieldTypeInteger, Description: "Per-request timeout in seconds. Defaults to 600."},
+				{Name: "model_aliases", Type: pluginapi.ConfigFieldTypeString, Description: "Optional alias=cursor-model pairs, comma separated. Registers each alias as a model this account can serve, so it joins the same routing pool as another provider offering that id."},
 			},
 		},
-		// auth_provider is deliberately absent. Cursor has no OAuth flow this
-		// plugin can drive, so advertising it would put a login button in the
-		// management panel that cannot do anything but fail.
 		"capabilities": map[string]any{
 			"model_registrar":         true,
+			"model_provider":          true,
+			"auth_provider":           true,
 			"executor":                true,
-			"executor_model_scope":    "static",
+			"executor_model_scope":    pluginapi.ExecutorModelScopeBoth,
 			"executor_input_formats":  []string{"chat-completions"},
 			"executor_output_formats": []string{"chat-completions"},
+			"usage_plugin":            true,
+			"management_api":          true,
 		},
 	}
 }
 
-// ---------- models ----------
+// ---------- auth provider ----------
 
-// modelInfo is one entry in the host's model registry.
-type modelInfo struct {
-	ID                         string   `json:"ID"`
-	Object                     string   `json:"Object"`
-	OwnedBy                    string   `json:"OwnedBy"`
-	DisplayName                string   `json:"DisplayName"`
-	SupportedGenerationMethods []string `json:"SupportedGenerationMethods"`
-	ContextLength              int      `json:"ContextLength"`
-	MaxCompletionTokens        int      `json:"MaxCompletionTokens"`
-	UserDefined                bool     `json:"UserDefined"`
-}
-
-// modelRegistration publishes the models this account may actually run. If
-// there is no credential, or the backend refuses, it publishes none rather than
-// advertising names the gateway would then fail to serve.
-func modelRegistration() map[string]any {
-	models := make([]modelInfo, 0)
-
-	if c := clientFor(); c != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		available, err := c.models(ctx)
-		if err == nil {
-			for _, m := range available {
-				name := m.DisplayName
-				if name == "" {
-					name = m.ModelID
-				}
-				models = append(models, modelInfo{
-					ID:                         m.ModelID,
-					Object:                     "model",
-					OwnedBy:                    pluginID,
-					DisplayName:                name,
-					SupportedGenerationMethods: []string{"chat"},
-					// The backend's model descriptor carries no context window
-					// or output cap, so these stay at zero rather than being
-					// guessed; the host reads zero as unspecified.
-					ContextLength:       0,
-					MaxCompletionTokens: 0,
-					UserDefined:         true,
-				})
-			}
-		}
+func authLoginStart() []byte {
+	loginURL, state, err := startLogin()
+	if err != nil {
+		return errorEnvelope("login_start_failed", err.Error())
 	}
-
-	return map[string]any{"Provider": pluginID, "Models": models}
+	return okEnvelope(pluginapi.AuthLoginStartResponse{
+		Provider:  pluginID,
+		URL:       loginURL,
+		State:     state.encode(),
+		ExpiresAt: time.Now().Add(loginExpiry).UTC(),
+	})
 }
 
-// ---------- execution ----------
-
-// executorRequest is the host's envelope around an OpenAI-shaped payload.
-type executorRequest struct {
-	Model   string `json:"Model"`
-	Payload []byte `json:"Payload"`
-}
-
-// chatRequest is the subset of the chat-completions body this plugin honours.
-type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
-}
-
-type chatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
-}
-
-func execute(body []byte, stream bool) []byte {
-	var req executorRequest
+func authLoginPoll(body []byte) []byte {
+	var req pluginapi.AuthLoginPollRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		return errorEnvelope("invalid_request", "decode executor request: "+err.Error())
+		return errorEnvelope("invalid_request", "decode login poll request: "+err.Error())
 	}
-	var chat chatRequest
-	if err := json.Unmarshal(req.Payload, &chat); err != nil {
-		return errorEnvelope("invalid_request", "decode chat-completions payload: "+err.Error())
-	}
-
-	model := req.Model
-	if model == "" {
-		model = chat.Model
-	}
-	prompt := flattenMessages(chat.Messages)
-	if prompt == "" {
-		return errorEnvelope("invalid_request", "no prompt content in messages")
+	state, err := decodeLoginState(req.State)
+	if err != nil {
+		return okEnvelope(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusError,
+			Message: err.Error(),
+		})
 	}
 
-	c := clientFor()
-	if c == nil {
-		return errorEnvelope("not_configured", "no access_token configured for "+pluginID)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), snapshot().timeout())
+	ctx, cancel := requestContext(60 * time.Second)
 	defer cancel()
 
-	res, err := c.run(ctx, model, prompt)
+	status, stored, err := pollLogin(ctx, httpClient(), state)
+	switch {
+	case status == loginDenied:
+		return okEnvelope(pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: err.Error()})
+	case err != nil:
+		return okEnvelope(pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: err.Error()})
+	case status == loginPending:
+		return okEnvelope(pluginapi.AuthLoginPollResponse{
+			Status:  pluginapi.AuthLoginStatusPending,
+			Message: "waiting for the browser sign-in to complete",
+		})
+	}
+
+	return okEnvelope(pluginapi.AuthLoginPollResponse{
+		Status:  pluginapi.AuthLoginStatusSuccess,
+		Message: "signed in to Cursor",
+		Auth:    authData(stored),
+	})
+}
+
+func authRefresh(body []byte) []byte {
+	var req pluginapi.AuthRefreshRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return errorEnvelope("invalid_request", "decode refresh request: "+err.Error())
+	}
+	stored, err := decodeStoredAuth(req.StorageJSON)
 	if err != nil {
-		return errorEnvelope("upstream_error", err.Error())
+		return errorEnvelope("invalid_auth", err.Error())
+	}
+	if stored.RefreshToken == "" {
+		// A token supplied through config has no refresh token. Say so rather
+		// than reporting a refresh that did not happen.
+		return errorEnvelope("not_refreshable", "this credential was configured rather than signed in, so it cannot be refreshed")
 	}
 
-	id := "chatcmpl-" + newUUID()
-	if !stream {
-		return okEnvelope(map[string]any{
-			"Payload": completionJSON(model, id, res),
-			"Headers": map[string][]string{"content-type": {"application/json"}},
-		})
+	ctx, cancel := requestContext(60 * time.Second)
+	defer cancel()
+
+	refreshed, err := refreshAccessToken(ctx, httpClient(), stored)
+	if err != nil {
+		return errorEnvelope("refresh_failed", err.Error())
 	}
-	return okEnvelope(map[string]any{
-		"headers": map[string][]string{"content-type": {"text/event-stream"}},
-		"chunks":  streamChunks(model, id, res),
+	return okEnvelope(pluginapi.AuthRefreshResponse{
+		Auth: authData(refreshed),
+		// Cursor's session tokens run about 60 days; refreshing daily keeps one
+		// well clear of expiry without polling the account plane hard.
+		NextRefreshAfter: time.Now().Add(24 * time.Hour).UTC(),
 	})
-}
-
-// flattenMessages collapses an OpenAI message array into a single prompt. The
-// agent backend takes one user message per turn rather than a conversation
-// array, so a multi-turn exchange is rendered as labelled text.
-func flattenMessages(messages []chatMessage) string {
-	var b strings.Builder
-	for _, m := range messages {
-		text := contentText(m.Content)
-		if text == "" {
-			continue
-		}
-		switch m.Role {
-		case "system":
-			b.WriteString(text)
-		case "user":
-			b.WriteString("\n\nUser: ")
-			b.WriteString(text)
-		case "assistant":
-			b.WriteString("\n\nAssistant: ")
-			b.WriteString(text)
-		default:
-			b.WriteString("\n\n")
-			b.WriteString(text)
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
-// contentText handles both the string and the content-part array forms of an
-// OpenAI message body.
-func contentText(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
-	}
-	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(raw, &parts); err != nil {
-		return ""
-	}
-	var b strings.Builder
-	for _, p := range parts {
-		b.WriteString(p.Text)
-	}
-	return b.String()
-}
-
-// ---------- OpenAI response shaping ----------
-
-// completionJSON renders the finished turn. Token counts are the backend's own,
-// read from the frame that closes the turn, not estimated.
-func completionJSON(model, id string, res runResult) []byte {
-	raw, _ := json.Marshal(map[string]any{
-		"id":      id,
-		"object":  "chat.completion",
-		"created": time.Now().Unix(),
-		"model":   model,
-		"choices": []map[string]any{{
-			"index":         0,
-			"message":       map[string]string{"role": "assistant", "content": res.Text},
-			"finish_reason": "stop",
-		}},
-		"usage": map[string]int{
-			"prompt_tokens":     res.Usage.Input,
-			"completion_tokens": res.Usage.Output,
-			"total_tokens":      res.Usage.Input + res.Usage.Output,
-		},
-	})
-	return raw
-}
-
-// streamChunks renders the answer as SSE. The host's executor interface takes
-// its chunks in one batch, so this replays a finished run rather than emitting
-// live deltas: the response is correct, the timing is not incremental. That is
-// a limit of the host interface, not of the backend, which does stream.
-func streamChunks(model, id string, res runResult) []map[string]any {
-	created := time.Now().Unix()
-	frame := func(delta map[string]any, finish any) map[string]any {
-		raw, _ := json.Marshal(map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []map[string]any{{
-				"index":         0,
-				"delta":         delta,
-				"finish_reason": finish,
-			}},
-		})
-		return map[string]any{"Payload": []byte("data: " + string(raw) + "\n\n")}
-	}
-	return []map[string]any{
-		frame(map[string]any{"role": "assistant"}, nil),
-		frame(map[string]any{"content": res.Text}, nil),
-		frame(map[string]any{}, "stop"),
-		{"Payload": []byte("data: [DONE]\n\n")},
-	}
-}
-
-// ---------- auth record ----------
-//
-// The credential is configured, not brokered: the host hands this plugin a
-// Cursor session token through plugins.configs.cursor.access_token. There is no
-// login to drive from here, which is why registration() does not advertise
-// auth_provider.
-//
-// The record below carries no secret. It exists so the host has something to
-// bind the provider to and so the account appears in the management panel.
-
-func authRecord() map[string]any {
-	storage, _ := json.Marshal(map[string]string{"type": pluginID})
-	return map[string]any{
-		"Provider":    pluginID,
-		"ID":          pluginID,
-		"FileName":    pluginID + ".json",
-		"Label":       "Cursor",
-		"StorageJSON": storage,
-		"Metadata":    map[string]any{"type": pluginID},
-	}
 }
 
 // authParse claims an auth file only when it is one this plugin wrote.
 func authParse(body []byte) []byte {
-	var req struct {
-		StorageJSON []byte `json:"StorageJSON"`
+	var req pluginapi.AuthParseRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
-	_ = json.Unmarshal(body, &req)
+	stored, err := decodeStoredAuth(req.RawJSON)
+	if err != nil || stored.Type != pluginID {
+		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
+	}
+	return okEnvelope(pluginapi.AuthParseResponse{Handled: true, Auth: authData(stored)})
+}
 
-	var probe struct {
-		Type string `json:"type"`
+// authData renders a stored credential as the host's auth record.
+func authData(stored storedAuth) pluginapi.AuthData {
+	stored.Type = pluginID
+	raw, _ := json.Marshal(stored)
+
+	id := stored.AuthID
+	if id == "" {
+		id = pluginID
 	}
-	_ = json.Unmarshal(req.StorageJSON, &probe)
-	if probe.Type != pluginID {
-		return okEnvelope(map[string]any{"Handled": false})
+	return pluginapi.AuthData{
+		Provider:    pluginID,
+		ID:          id,
+		FileName:    pluginID + "-" + id + ".json",
+		Label:       "Cursor",
+		StorageJSON: raw,
+		Metadata:    map[string]any{"type": pluginID},
 	}
-	return okEnvelope(map[string]any{"Handled": true, "Auth": authRecord()})
+}
+
+func decodeStoredAuth(raw []byte) (storedAuth, error) {
+	var stored storedAuth
+	if len(raw) == 0 {
+		return stored, errNoCredential
+	}
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return stored, errNoCredential
+	}
+	return stored, nil
+}
+
+// ---------- management API ----------
+
+func managementRegistration() map[string]any {
+	return map[string]any{
+		"resources": []pluginapi.ResourceRoute{{
+			Path:        "/quota",
+			Menu:        "Cursor Quota",
+			Description: "Plan, subscription state, and this month's usage for each signed-in Cursor account.",
+		}},
+	}
+}
+
+func managementHandle(body []byte) []byte {
+	var req pluginapi.ManagementRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return errorEnvelope("invalid_request", "decode management request: "+err.Error())
+	}
+	page, status := renderQuotaPage()
+	return okEnvelope(pluginapi.ManagementResponse{
+		StatusCode: status,
+		Headers:    http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+		Body:       page,
+	})
 }

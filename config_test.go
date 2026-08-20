@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -17,7 +19,7 @@ func reconfigureBody(yamlBlock string) []byte {
 }
 
 func TestApplyConfigReadsHostYAML(t *testing.T) {
-	t.Cleanup(func() { current, client = config{}, nil })
+	t.Cleanup(func() { current = config{} })
 
 	// Byte-for-byte the shape config.yaml produces, including the keys the host
 	// adds and this plugin does not own.
@@ -49,7 +51,7 @@ timeout_seconds: 900
 // A reconfigure the plugin cannot read must say so rather than quietly leaving
 // the plugin with no credential, which is how the empty model list hid.
 func TestApplyConfigRefusesUnreadable(t *testing.T) {
-	t.Cleanup(func() { current, client = config{}, nil })
+	t.Cleanup(func() { current = config{} })
 
 	for _, tc := range []struct{ name, body string }{
 		{"not json", "this is not json"},
@@ -75,5 +77,67 @@ func TestTimeoutDefault(t *testing.T) {
 	}
 	if got := (config{Timeout: 30}).timeout().Seconds(); got != 30 {
 		t.Errorf("timeout = %v; want 30", got)
+	}
+}
+
+// Aliases are how a Cursor account joins another provider's routing pool for
+// the same model id.
+func TestConfigAliases(t *testing.T) {
+	t.Cleanup(func() { current = config{} })
+
+	if err := applyConfig(reconfigureBody(
+		"model_aliases: \"grok-4.6=cursor-grok-4.5-high, claude-opus-5=claude-opus-5-thinking-high\"\n",
+	)); err != nil {
+		t.Fatalf("applyConfig: %v", err)
+	}
+
+	got := snapshot().aliases()
+	if got["grok-4.6"] != "cursor-grok-4.5-high" {
+		t.Errorf("grok-4.6 -> %q", got["grok-4.6"])
+	}
+	if got["claude-opus-5"] != "claude-opus-5-thinking-high" {
+		t.Errorf("claude-opus-5 -> %q", got["claude-opus-5"])
+	}
+	if resolveModel("grok-4.6") != "cursor-grok-4.5-high" {
+		t.Error("resolveModel did not follow the alias")
+	}
+	// An id that is not an alias must pass through untouched.
+	if resolveModel("composer-2.5") != "composer-2.5" {
+		t.Error("resolveModel rewrote a non-alias id")
+	}
+}
+
+// A login URL must carry a challenge derived from the verifier the poll will
+// present, or the flow completes in the browser and never resolves here.
+func TestLoginChallengeMatchesVerifier(t *testing.T) {
+	url, state, err := startLogin()
+	if err != nil {
+		t.Fatalf("startLogin: %v", err)
+	}
+	if !strings.Contains(url, "cursor.com/loginDeepControl") {
+		t.Errorf("login URL is not the Cursor login page: %s", url)
+	}
+	if !strings.Contains(url, "uuid="+state.UUID) {
+		t.Error("login URL does not carry the uuid the poll will use")
+	}
+
+	// Cursor hashes the encoded verifier string, not the bytes behind it.
+	sum := sha256.Sum256([]byte(state.Verifier))
+	want := "challenge=" + base64.RawURLEncoding.EncodeToString(sum[:])
+	if !strings.Contains(url, want) {
+		t.Errorf("challenge is not SHA-256 of the encoded verifier\n url  = %s\n want = %s", url, want)
+	}
+
+	// The state must survive a round trip, since the host hands it back to a
+	// process that may have reloaded in between.
+	back, err := decodeLoginState(state.encode())
+	if err != nil {
+		t.Fatalf("decodeLoginState: %v", err)
+	}
+	if back.Verifier != state.Verifier || back.UUID != state.UUID {
+		t.Error("login state did not survive the round trip")
+	}
+	if back.MachineID == "" || back.MachineID == back.MacMachineID {
+		t.Error("login must mint two distinct device ids")
 	}
 }

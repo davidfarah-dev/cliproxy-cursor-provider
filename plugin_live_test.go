@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -52,7 +53,7 @@ func decode(t *testing.T, raw []byte) map[string]any {
 func TestLiveModelRegistration(t *testing.T) {
 	configure(t)
 
-	models, _ := modelRegistration()["Models"].([]modelInfo)
+	models := configuredModels()
 	if len(models) == 0 {
 		t.Fatal("no models registered; expected the account's usable model list")
 	}
@@ -107,5 +108,38 @@ func TestLiveChatCompletion(t *testing.T) {
 	}
 	if completion.Usage.TotalTokens != completion.Usage.PromptTokens+completion.Usage.CompletionTokens {
 		t.Error("total_tokens is not the sum of prompt and completion")
+	}
+}
+
+// The login flow, driven through the plugin's own dispatch path. This does not
+// complete a sign-in (that needs a browser); it proves the URL is real and the
+// poll endpoint accepts the verifier and reports the flow as still pending
+// rather than rejecting it. A malformed challenge or verifier fails here.
+func TestLiveLoginStartAndPoll(t *testing.T) {
+	if os.Getenv("CURSOR_LIVE_LOGIN") == "" {
+		t.Skip("CURSOR_LIVE_LOGIN unset; skipping live login probe")
+	}
+
+	start := decode(t, handleMethod("auth.login.start", nil))
+	loginURL, _ := start["URL"].(string)
+	state, _ := start["State"].(string)
+	if !strings.Contains(loginURL, "https://cursor.com/loginDeepControl?challenge=") {
+		t.Fatalf("unexpected login URL: %q", loginURL)
+	}
+	if state == "" {
+		t.Fatal("login start returned no state to poll with")
+	}
+	t.Logf("login URL = %s", loginURL)
+
+	body, _ := json.Marshal(map[string]any{"Provider": "cursor", "State": state})
+	poll := decode(t, handleMethod("auth.login.poll", body))
+	status, _ := poll["Status"].(string)
+	message, _ := poll["Message"].(string)
+	t.Logf("poll status = %q message = %q", status, message)
+
+	// Nobody has opened the browser, so the only correct answer is "pending".
+	// "error" means the backend rejected our verifier or the request shape.
+	if status != "pending" {
+		t.Fatalf("poll returned %q (%s); want pending", status, message)
 	}
 }

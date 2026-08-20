@@ -27,6 +27,13 @@ const (
 	// every request regardless of how faithfully a client is imitated.
 	agentEndpoint = "https://agentn.api5.cursor.sh"
 
+	// apiEndpoint serves the account plane: login polling, token refresh, and
+	// the subscription and usage reads behind the quota view.
+	apiEndpoint = "https://api2.cursor.sh"
+
+	// userAgent identifies this client to the account plane.
+	userAgent = "Cursor/" + clientVersion
+
 	// clientVersion is the Cursor build this client presents itself as. The
 	// backend gates on it, so it has to track a version Cursor still accepts.
 	clientVersion = "3.16.29"
@@ -368,4 +375,103 @@ func newUUID() string {
 	b[6] = (b[6] & 0x0F) | 0x40
 	b[8] = (b[8] & 0x3F) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// ---------- account plane ----------
+
+// accountProfile is the subscription side of the quota view.
+type accountProfile struct {
+	MembershipType           string `json:"membershipType"`
+	IndividualMembershipType string `json:"individualMembershipType"`
+	TeamMembershipType       string `json:"teamMembershipType"`
+	SubscriptionStatus       string `json:"subscriptionStatus"`
+	IsTeamMember             bool   `json:"isTeamMember"`
+	IsYearlyPlan             bool   `json:"isYearlyPlan"`
+	TrialEligible            bool   `json:"trialEligible"`
+	LastPaymentFailed        bool   `json:"lastPaymentFailed"`
+	PendingCancellationDate  any    `json:"pendingCancellationDate"`
+}
+
+// plan reports the effective plan name, preferring the more specific field.
+func (p accountProfile) plan() string {
+	for _, candidate := range []string{p.IndividualMembershipType, p.TeamMembershipType, p.MembershipType} {
+		if candidate != "" {
+			return candidate
+		}
+	}
+	return "unknown"
+}
+
+// usageBucket is one model family's counters. A nil limit means the plan does
+// not cap that axis, which is not the same as a limit of zero.
+type usageBucket struct {
+	NumRequests      int  `json:"numRequests"`
+	NumRequestsTotal int  `json:"numRequestsTotal"`
+	NumTokens        int  `json:"numTokens"`
+	MaxRequestUsage  *int `json:"maxRequestUsage"`
+	MaxTokenUsage    *int `json:"maxTokenUsage"`
+}
+
+// accountUsage is the usage side of the quota view, keyed by model family.
+type accountUsage struct {
+	StartOfMonth time.Time
+	Buckets      map[string]usageBucket
+}
+
+// profile reads the account's subscription state.
+func (c *cursorClient) profile(ctx context.Context) (accountProfile, error) {
+	var out accountProfile
+	err := c.accountGet(ctx, "/auth/full_stripe_profile", &out)
+	return out, err
+}
+
+// usage reads the account's usage counters.
+func (c *cursorClient) usage(ctx context.Context) (accountUsage, error) {
+	out := accountUsage{Buckets: map[string]usageBucket{}}
+
+	var raw map[string]json.RawMessage
+	if err := c.accountGet(ctx, "/auth/usage", &raw); err != nil {
+		return out, err
+	}
+	for key, value := range raw {
+		if key == "startOfMonth" {
+			var when time.Time
+			if json.Unmarshal(value, &when) == nil {
+				out.StartOfMonth = when
+			}
+			continue
+		}
+		var bucket usageBucket
+		if json.Unmarshal(value, &bucket) == nil {
+			out.Buckets[key] = bucket
+		}
+	}
+	return out, nil
+}
+
+// accountGet performs a plain REST read against the account plane. These
+// endpoints are ordinary JSON over bearer auth, not Connect RPCs.
+func (c *cursorClient) accountGet(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiEndpoint+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("authorization", "Bearer "+c.token)
+	req.Header.Set("user-agent", userAgent)
+	req.Header.Set("x-cursor-client-version", clientVersion)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, truncate(string(raw), 200))
+	}
+	return json.Unmarshal(raw, out)
 }

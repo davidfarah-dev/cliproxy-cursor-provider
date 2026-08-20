@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// defaultTimeout bounds one turn. Agent turns are long; this is not a connect
+// timeout.
+const defaultTimeout = 600 * time.Second
+
+// errNoCredential is returned wherever a credential is required and absent.
+var errNoCredential = errors.New("no Cursor credential: sign in from the management panel, or set access_token")
+
+// config holds the plugin-owned fields from plugins.configs.cursor. The host
+// hands them over as YAML, so the tags are yaml tags.
+type config struct {
+	// AccessToken is an optional credential for headless setups that cannot run
+	// a browser login. Signing in is the normal path and takes precedence.
+	AccessToken  string `yaml:"access_token"`
+	MachineID    string `yaml:"machine_id"`
+	MacMachineID string `yaml:"mac_machine_id"`
+	Timeout      int    `yaml:"timeout_seconds"`
+	// ModelAliases registers extra ids this account can serve, so a request for
+	// an id another provider also offers can be routed to either. Written as
+	// "alias=cursor-model" pairs, comma separated.
+	ModelAliases string `yaml:"model_aliases"`
+}
+
+// timeout is the configured per-turn bound, or the default when unset.
+func (c config) timeout() time.Duration {
+	if c.Timeout <= 0 {
+		return defaultTimeout
+	}
+	return time.Duration(c.Timeout) * time.Second
+}
+
+// aliases parses the alias config into alias -> cursor model id.
+func (c config) aliases() map[string]string {
+	out := map[string]string{}
+	for _, pair := range strings.Split(c.ModelAliases, ",") {
+		alias, target, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		alias, target = strings.TrimSpace(alias), strings.TrimSpace(target)
+		if !ok || alias == "" || target == "" {
+			continue
+		}
+		out[alias] = target
+	}
+	return out
+}
+
+// credential returns the configured credential, if there is one.
+func (c config) credential() (storedAuth, bool) {
+	if c.AccessToken == "" {
+		return storedAuth{}, false
+	}
+	return storedAuth{
+		Type:         pluginID,
+		AccessToken:  c.AccessToken,
+		MachineID:    c.MachineID,
+		MacMachineID: c.MacMachineID,
+	}, true
+}
+
+var (
+	mu      sync.RWMutex
+	current config
+)
+
+func snapshot() config {
+	mu.RLock()
+	defer mu.RUnlock()
+	return current
+}
+
+// applyConfig adopts the settings the host sends with plugin.reconfigure.
+//
+// The host does not send a JSON object. It sends the plugin's own YAML block
+// from config.yaml, base64-encoded, under config_yaml; a []byte field decodes
+// that base64 for us. Reading it any other way leaves the plugin with no
+// settings at all, which is exactly what it did until this was measured against
+// a running host.
+func applyConfig(body []byte) error {
+	var req struct {
+		ConfigYAML []byte `json:"config_yaml"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return fmt.Errorf("decode reconfigure request: %w", err)
+	}
+	if len(req.ConfigYAML) == 0 {
+		return errors.New("reconfigure carried no config_yaml")
+	}
+
+	var cfg config
+	if err := yaml.Unmarshal(req.ConfigYAML, &cfg); err != nil {
+		return fmt.Errorf("parse plugin config: %w", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	current = cfg
+	return nil
+}
+
+// clientFor builds a protocol client for one credential.
+func clientFor(stored storedAuth) *cursorClient {
+	return newCursorClient(stored.AccessToken, stored.MachineID, stored.MacMachineID, snapshot().timeout())
+}
+
+// httpClient is the plain client used for the account plane, where no Cursor
+// request framing is involved.
+func httpClient() *http.Client {
+	return &http.Client{Timeout: 60 * time.Second}
+}
+
+func requestContext(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
