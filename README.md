@@ -69,6 +69,14 @@ plugins:
       timeout_seconds: 600
 ```
 
+CLIProxyAPI builds one client per auth entry, and a provider with no entry
+registers no models however well it is configured. This plugin's credential lives in
+`config.yaml`, so its auth entry is just a marker naming the provider. Create it once:
+
+```bash
+echo '{"type":"cursor"}' > auths/cursor.json    # path from auth-dir in config.yaml
+```
+
 Restart the proxy and confirm registration:
 
 ```bash
@@ -84,6 +92,10 @@ curl -s http://127.0.0.1:8317/v0/management/plugins \
 | `machine_id` | *(empty)* | `telemetry.machineId`; feeds the request checksum. |
 | `mac_machine_id` | *(empty)* | `telemetry.macMachineId`. |
 | `timeout_seconds` | `600` | Per-request timeout. |
+
+The host delivers this block to the plugin as YAML, not as JSON. A plugin that reads it as a
+JSON object silently runs with no credential: it registers no models and refuses every request.
+`TestApplyConfigReadsHostYAML` pins the envelope a running host actually sends.
 
 ## Models
 
@@ -125,7 +137,8 @@ There is a live end-to-end test that runs a real turn and asserts real token cou
 unless a credential is supplied:
 
 ```bash
-CURSOR_ACCESS_TOKEN=... CURSOR_MACHINE_ID=... CURSOR_MAC_MACHINE_ID=... go test -run TestLive -v
+go test ./...                                    # config and envelope tests, no credential needed
+CURSOR_ACCESS_TOKEN=... CURSOR_MACHINE_ID=... CURSOR_MAC_MACHINE_ID=... go test -v ./...
 ```
 
 Cross-building for Linux from another platform is easiest in Docker:
