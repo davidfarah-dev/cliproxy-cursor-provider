@@ -5,6 +5,7 @@ import (
 	"html"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -48,17 +49,21 @@ func renderAccount(id string, stored storedAuth) string {
 	client := clientFor(stored)
 	var b strings.Builder
 
+	// Name the account by its own email where the backend will tell us, rather
+	// than by the opaque id the host filed it under.
 	label := id
 	if label == "configured" {
 		label = "configured token"
 	}
-	fmt.Fprintf(&b, `<section class="card"><h2>Account <span class="mono">%s</span></h2>`, html.EscapeString(label))
+	if who, err := client.identity(ctx); err == nil && who.Email != "" {
+		label = who.Email
+	}
+	fmt.Fprintf(&b, `<section class="card"><h2>%s</h2>`, html.EscapeString(label))
 
-	profile, err := client.profile(ctx)
-	if err != nil {
-		fmt.Fprintf(&b, `<p class="err">Could not read the subscription: %s</p>`, html.EscapeString(err.Error()))
+	b.WriteString(`<dl class="facts">`)
+	if profile, err := client.profile(ctx); err != nil {
+		fmt.Fprintf(&b, `<dt>Plan</dt><dd class="err">unreadable: %s</dd>`, html.EscapeString(err.Error()))
 	} else {
-		b.WriteString(`<dl class="facts">`)
 		fact(&b, "Plan", profile.plan())
 		fact(&b, "Subscription", profile.SubscriptionStatus)
 		fact(&b, "Billing", map[bool]string{true: "yearly", false: "monthly"}[profile.IsYearlyPlan])
@@ -68,35 +73,68 @@ func renderAccount(id string, stored storedAuth) string {
 		if profile.LastPaymentFailed {
 			fact(&b, "Last payment", "FAILED")
 		}
-		b.WriteString(`</dl>`)
 	}
+	if limit, err := client.spendLimit(ctx); err == nil {
+		switch {
+		case limit.HardLimitDollars != nil:
+			fact(&b, "Usage-based spend", fmt.Sprintf("capped at $%d", *limit.HardLimitDollars))
+		case limit.NoUsageBasedAllowed:
+			fact(&b, "Usage-based spend", "not enabled")
+		default:
+			fact(&b, "Usage-based spend", "enabled, uncapped")
+		}
+	}
+	b.WriteString(`</dl>`)
 
 	usage, err := client.usage(ctx)
 	if err != nil {
-		fmt.Fprintf(&b, `<p class="err">Could not read usage: %s</p>`, html.EscapeString(err.Error()))
-		b.WriteString(`</section>`)
+		fmt.Fprintf(&b, `<p class="err">Could not read usage: %s</p></section>`, html.EscapeString(err.Error()))
+		return b.String()
+	}
+	if len(usage.Models) == 0 {
+		b.WriteString(`<p class="since">No usage recorded in this billing period.</p></section>`)
 		return b.String()
 	}
 
-	if !usage.StartOfMonth.IsZero() {
-		fmt.Fprintf(&b, `<p class="since">Counting since %s</p>`,
-			html.EscapeString(usage.StartOfMonth.Format("2 January 2006")))
-	}
+	// Costliest first: the row someone opens this page to find.
+	models := append([]modelSpend(nil), usage.Models...)
+	sort.Slice(models, func(i, j int) bool { return models[i].Cents > models[j].Cents })
 
-	families := make([]string, 0, len(usage.Buckets))
-	for family := range usage.Buckets {
-		families = append(families, family)
+	b.WriteString(`<table><thead><tr><th>Model</th><th>Tier</th><th>Input</th><th>Output</th>` +
+		`<th>Cache read</th><th>Cache write</th><th>Cost</th></tr></thead><tbody>`)
+	for _, m := range models {
+		fmt.Fprintf(&b, `<tr><td class="mono">%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(m.Model), m.Tier,
+			thousands(m.InputTokens), thousands(m.OutputTokens),
+			thousands(m.CacheReadTokens), thousands(m.CacheWriteTokens), dollars(m.Cents))
 	}
-	sort.Strings(families)
-
-	b.WriteString(`<table><thead><tr><th>Model family</th><th>Requests</th><th>Limit</th><th>Tokens</th></tr></thead><tbody>`)
-	for _, family := range families {
-		bucket := usage.Buckets[family]
-		fmt.Fprintf(&b, `<tr><td class="mono">%s</td><td>%d</td><td>%s</td><td>%d</td></tr>`,
-			html.EscapeString(family), bucket.NumRequests, limitText(bucket.MaxRequestUsage), bucket.NumTokens)
-	}
+	fmt.Fprintf(&b, `<tr class="total"><td>Total</td><td></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+		thousands(usage.InputTokens), thousands(usage.OutputTokens),
+		thousands(usage.CacheReadTokens), thousands(usage.CacheWriteTokens), dollars(usage.Cents))
 	b.WriteString(`</tbody></table></section>`)
 	return b.String()
+}
+
+// dollars renders a cent count as money. The backend reports fractional cents,
+// which are real: they add up across a billing period.
+func dollars(cents float64) string {
+	return fmt.Sprintf("$%.2f", cents/100)
+}
+
+// thousands groups a token count so a seven-digit number stays readable.
+func thousands(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	if n < 0 {
+		return s
+	}
+	var out []byte
+	for i, digit := range []byte(s) {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			out = append(out, ',')
+		}
+		out = append(out, digit)
+	}
+	return string(out)
 }
 
 func renderGatewayUsage() string {
@@ -106,24 +144,18 @@ func renderGatewayUsage() string {
 	}
 	var b strings.Builder
 	b.WriteString(`<section class="card"><h2>Sent through this gateway</h2>` +
-		`<p class="since">Counted since this plugin was last loaded, so it resets on restart.</p>` +
-		`<table><thead><tr><th>Model</th><th>Requests</th><th>Last used</th></tr></thead><tbody>`)
+		`<p class="since">Counted since this plugin was last loaded, so it resets on restart. ` +
+		`Cursor's own figures above are the billing truth; these only say what passed through here.</p>` +
+		`<table><thead><tr><th>Model</th><th>Requests</th><th>Failed</th><th>Input</th><th>Output</th>` +
+		`<th>Last used</th></tr></thead><tbody>`)
 	for _, row := range observed {
-		fmt.Fprintf(&b, `<tr><td class="mono">%s</td><td>%d</td><td>%s</td></tr>`,
-			html.EscapeString(row.Model), row.Usage.Requests,
+		fmt.Fprintf(&b, `<tr><td class="mono">%s</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td></tr>`,
+			html.EscapeString(row.Model), row.Usage.Requests, row.Usage.Failures,
+			thousands(row.Usage.InputTokens), thousands(row.Usage.OutputTokens),
 			html.EscapeString(row.Usage.LastUsed.Format("2006-01-02 15:04 MST")))
 	}
 	b.WriteString(`</tbody></table></section>`)
 	return b.String()
-}
-
-// limitText renders a quota ceiling. A nil limit means the plan does not cap
-// that axis, which must not be shown as a limit of zero.
-func limitText(limit *int) string {
-	if limit == nil {
-		return "uncapped"
-	}
-	return fmt.Sprintf("%d", *limit)
 }
 
 func fact(b *strings.Builder, name, value string) {
@@ -157,6 +189,7 @@ table{width:100%;border-collapse:collapse;overflow-x:auto;display:block}
 th,td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--muted);font-weight:500;font-size:.85rem}
 tbody tr:last-child td{border-bottom:none}
+.total td{font-weight:600;border-top:2px solid var(--line)}
 .empty p{color:var(--muted);margin:0}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.88em}
 </style>

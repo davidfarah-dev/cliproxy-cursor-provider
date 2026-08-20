@@ -143,3 +143,87 @@ func TestLiveLoginStartAndPoll(t *testing.T) {
 		t.Fatalf("poll returned %q (%s); want pending", status, message)
 	}
 }
+
+// A thinking model must deliver its reasoning to the client, not have it read
+// off the wire and dropped. This asserts on the shipped OpenAI shape, so it
+// fails if the reasoning is captured but never rendered.
+func TestLiveThinkingReachesTheClient(t *testing.T) {
+	configure(t)
+
+	const model = "claude-opus-5-thinking-low"
+	payload, _ := json.Marshal(map[string]any{
+		"model": model,
+		"messages": []map[string]string{{
+			"role":    "user",
+			"content": "A farmer has 17 sheep. All but 9 run away. How many are left? Answer with just the number.",
+		}},
+	})
+	body, _ := json.Marshal(map[string]any{"Model": model, "Payload": payload})
+
+	res := decode(t, execute(body, false))
+	encoded, ok := res["Payload"].(string)
+	if !ok {
+		t.Fatalf("no Payload in result: %+v", res)
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+
+	var completion struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage struct {
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &completion); err != nil {
+		t.Fatalf("parse completion: %v (%s)", err, raw)
+	}
+	if len(completion.Choices) == 0 {
+		t.Fatalf("no choices: %s", raw)
+	}
+
+	answer := completion.Choices[0].Message.Content
+	reasoning := completion.Choices[0].Message.ReasoningContent
+	t.Logf("content   = %q", answer)
+	t.Logf("reasoning = %d chars, first 160: %q", len(reasoning), truncateForLog(reasoning, 160))
+	t.Logf("reasoning tokens reported = %d", completion.Usage.CompletionTokensDetails.ReasoningTokens)
+
+	if reasoning == "" {
+		t.Error("reasoning_content is empty; the backend's thinking was captured and dropped")
+	}
+	if answer == "" {
+		t.Error("content is empty")
+	}
+
+	// Streaming must carry it too, or the same answer loses its reasoning
+	// depending only on how it was requested.
+	streamRes := decode(t, execute(body, true))
+	chunks, _ := streamRes["chunks"].([]any)
+	var sawReasoning bool
+	for _, chunk := range chunks {
+		entry, _ := chunk.(map[string]any)
+		encodedChunk, _ := entry["Payload"].(string)
+		decodedChunk, _ := base64.StdEncoding.DecodeString(encodedChunk)
+		if strings.Contains(string(decodedChunk), "reasoning_content") {
+			sawReasoning = true
+		}
+	}
+	if !sawReasoning {
+		t.Error("no reasoning_content in the streamed chunks")
+	}
+}
+
+func truncateForLog(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	return s[:limit] + "..."
+}

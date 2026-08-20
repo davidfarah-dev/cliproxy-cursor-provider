@@ -149,6 +149,82 @@ Counts are **strings**, not numbers. Parse accordingly.
 A gateway doing pure inference simply never services those requests, so nothing is ever
 executed locally.
 
+## The account plane
+
+A second host, `https://api2.cursor.sh`, serves everything that is not inference. The chat RPCs
+that used to live there (`aiserver.v1.AiService/StreamChat` and friends) are retired and refuse
+every request, but the account plane is current and is what Cursor's own dashboard reads.
+
+| Call | Shape | What it gives |
+| --- | --- | --- |
+| `aiserver.v1.DashboardService/GetMe` | Connect unary, `{}` | `authId`, `email`, `userId` |
+| `aiserver.v1.DashboardService/GetAggregatedUsageEvents` | Connect unary, `{}` | per-model tokens and spend for the billing period, plus totals |
+| `aiserver.v1.DashboardService/GetHardLimit` | Connect unary, `{}` | usage-based spend policy |
+| `GET /auth/full_stripe_profile` | plain REST | plan, subscription status, billing period |
+
+`GetAggregatedUsageEvents` is the one that matters. Its token counts are **strings** on the wire,
+as in `turnEnded`, and its `totalCents` is a float carrying real fractional cents:
+
+```json
+{"aggregations":[{"modelIntent":"composer-2.5","inputTokens":"63830","outputTokens":"1114",
+  "cacheReadTokens":"78210","totalCents":5.0342,"tier":2}],
+ "totalInputTokens":"1996765","totalCostCents":1197.80285}
+```
+
+Do not use `GET /auth/usage`. It still answers 200, and it reports a single legacy `gpt-4` bucket
+that has read zero for a long time, so a quota view built on it looks healthy and says nothing.
+
+## Signing in
+
+Cursor's desktop client uses a PKCE-shaped device flow. Reproducing it is what lets a third party
+obtain a credential without a person copying one out of `state.vscdb`.
+
+1. Generate 32 random bytes and encode them **unpadded base64url**. That string is the verifier.
+2. The challenge is `base64url(sha256(verifier))`, where the hash is taken over the **encoded
+   verifier string**, not over the random bytes behind it. This is the detail that silently breaks
+   a port: the login page accepts a challenge derived from the raw bytes, and the poll then never
+   matches it.
+3. Open `https://cursor.com/loginDeepControl?challenge=<challenge>&uuid=<uuid>&mode=login&supportsSelectedTeamLogin=true`.
+4. Poll `GET https://api2.cursor.sh/auth/poll?uuid=<uuid>&verifier=<verifier>`:
+   - `404` means nobody has finished the browser side yet. It is the normal pending answer, not an error.
+   - `403` means an account sign-in policy refused the login.
+   - `200` returns `{"accessToken":…,"refreshToken":…,"authId":…}`.
+
+The access token is a WorkOS session JWT (`iss=https://authentication.cursor.sh`,
+`aud=https://cursor.com`), valid roughly 60 days.
+
+### Refreshing
+
+```
+POST https://api2.cursor.sh/oauth/token
+content-type: application/json
+
+{"grant_type":"refresh_token","client_id":"KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB","refresh_token":"…"}
+```
+
+The client id is Cursor's own for the production backend. The reply is `{"access_token":…}` in
+snake_case, unlike the camelCase poll reply. A reply carrying `shouldLogout: true` means the
+session was ended upstream and the credential is dead; the refresh token is not always rotated,
+so keep the working one when the reply carries none.
+
+### Device identity
+
+`machineId` and `macMachineId` are 32 random bytes as lowercase hex. They feed the request
+checksum and are not derived from any real hardware property, so a server-side install can mint
+its own at login and then hold them stable.
+
+## Thinking
+
+`agent.v1.ThinkingDeltaUpdate` (`text`, `thinking_style`) and `agent.v1.ThinkingCompletedUpdate`
+exist in the schema, and `ModelDetails` has a `thinking_details` field (field 2), whose message
+`agent.v1.ThinkingDetails` is **empty**, so it can only be a presence marker.
+
+Measured behavior, which does not match what the schema suggests: Cursor's own client never sets
+`thinking_details` anywhere in its bundle, and requests against `-thinking-` model ids, with and
+without the field set, returned no `thinkingDelta` frames and `reasoningTokens: "0"` in
+`turnEnded`. Treat reasoning text as something this backend may send and currently does not.
+Parse it if it arrives; do not advertise it as a feature on the strength of the schema alone.
+
 ## Recovering the schema
 
 Cursor bundles protobuf-es v1, which keeps every message as a plain JS literal in

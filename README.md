@@ -68,9 +68,15 @@ signing in carries a refresh token and is renewed automatically.
 
 ## Quota
 
-The panel gains a **Cursor Quota** page: plan and subscription state, this month's counters with
-their limits, and what this gateway itself has sent. An uncapped axis is shown as uncapped rather
-than as a limit of zero.
+The panel gains a **Cursor Quota** page, one card per signed-in account: the account's email, plan
+and subscription state, its usage-based spend policy, and a per-model table of input, output and
+cache tokens with the actual cost of each, costliest first. Below that, what this gateway itself
+has sent since the plugin last loaded.
+
+The figures come from `aiserver.v1.DashboardService/GetAggregatedUsageEvents`, the same call
+Cursor's own dashboard makes. The older `GET /auth/usage` endpoint is deliberately not used: it
+still answers, and it reports a single legacy `gpt-4` bucket that has read zero for a long time,
+so a quota page built on it looks healthy and tells you nothing.
 
 ## Sharing a model id with another provider
 
@@ -114,10 +120,22 @@ and so on are separate entries in Cursor's own catalog, not something this plugi
 
 ## Token accounting
 
-Token counts are the backend's own, read from the `turnEnded` frame that closes each turn, and
-reported as `prompt_tokens` / `completion_tokens` / `total_tokens`. They are not estimated. Cache
-read/write and reasoning counts are available on the wire and are not currently surfaced through
-the OpenAI shape, which has nowhere to put them.
+Token counts are the backend's own, read from the `turnEnded` frame that closes each turn. They
+are not estimated. Alongside `prompt_tokens` / `completion_tokens` / `total_tokens`, cached tokens
+are reported as `prompt_tokens_details.cached_tokens` and reasoning as
+`completion_tokens_details.reasoning_tokens`, so nothing the backend counts is dropped on the way
+out.
+
+## Reasoning
+
+When the backend streams reasoning, it is forwarded as `reasoning_content` on the message and as a
+`reasoning_content` delta in the stream, ahead of the answer it explains.
+
+Measured caveat, because the schema promises more than the wire delivers: `agent.v1` defines
+thinking updates and a `thinking_details` field on the model descriptor, but that message is empty,
+Cursor's own client never sets it, and requests against `-thinking-` model ids returned no thinking
+frames and `reasoningTokens: 0`. The path is implemented and tested; the backend is not currently
+sending anything down it.
 
 ## Limitations
 

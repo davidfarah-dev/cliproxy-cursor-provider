@@ -22,6 +22,21 @@ type modelUsage struct {
 	LastUsed     time.Time
 }
 
+// add folds one host usage record into a model's running totals.
+func (u *modelUsage) add(record pluginapi.UsageRecord) {
+	u.Requests++
+	if record.Failed {
+		u.Failures++
+	}
+	u.InputTokens += record.Detail.InputTokens
+	u.OutputTokens += record.Detail.OutputTokens
+
+	u.LastUsed = time.Now().UTC()
+	if !record.RequestedAt.IsZero() {
+		u.LastUsed = record.RequestedAt.UTC()
+	}
+}
+
 var (
 	usageMu    sync.Mutex
 	usageTotal = map[string]*modelUsage{}
@@ -47,11 +62,7 @@ func recordUsage(body []byte) {
 		entry = &modelUsage{}
 		usageTotal[record.Model] = entry
 	}
-	entry.Requests++
-	entry.LastUsed = time.Now().UTC()
-	if !record.RequestedAt.IsZero() {
-		entry.LastUsed = record.RequestedAt.UTC()
-	}
+	entry.add(record)
 }
 
 // gatewayUsage returns the observed totals, most recently used first.

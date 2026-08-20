@@ -105,7 +105,7 @@ func (c *cursorClient) models(ctx context.Context) ([]cursorModel, error) {
 	var out struct {
 		Models []cursorModel `json:"models"`
 	}
-	if err := c.unary(ctx, "agent.v1.AgentService/GetUsableModels", struct{}{}, &out); err != nil {
+	if err := c.unary(ctx, agentEndpoint, "agent.v1.AgentService/GetUsableModels", struct{}{}, &out); err != nil {
 		return nil, err
 	}
 
@@ -162,7 +162,7 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult
 		return res, err
 	}
 
-	body, err := c.post(ctx, "agent.v1.AgentService/Run", "application/connect+json", frame(payload))
+	body, err := c.post(ctx, agentEndpoint, "agent.v1.AgentService/Run", "application/connect+json", frame(payload))
 	if err != nil {
 		return res, err
 	}
@@ -216,8 +216,8 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult
 
 // post issues a Connect request and returns the response body for streaming.
 // The caller closes it.
-func (c *cursorClient) post(ctx context.Context, method, contentType string, body []byte) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agentEndpoint+"/"+method, bytes.NewReader(body))
+func (c *cursorClient) post(ctx context.Context, base, method, contentType string, body []byte) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/"+method, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -248,12 +248,12 @@ func (c *cursorClient) post(ctx context.Context, method, contentType string, bod
 }
 
 // unary posts a plain JSON request to a Connect unary method.
-func (c *cursorClient) unary(ctx context.Context, method string, in, out any) error {
+func (c *cursorClient) unary(ctx context.Context, base, method string, in, out any) error {
 	payload, err := json.Marshal(in)
 	if err != nil {
 		return err
 	}
-	body, err := c.post(ctx, method, "application/json", payload)
+	body, err := c.post(ctx, base, method, "application/json", payload)
 	if err != nil {
 		return err
 	}
@@ -378,6 +378,20 @@ func newUUID() string {
 }
 
 // ---------- account plane ----------
+//
+// These are the reads Cursor's own dashboard performs, on
+// aiserver.v1.DashboardService over the same Connect protocol as inference.
+// The older /auth/usage REST endpoint is deliberately not used: it reports a
+// single legacy "gpt-4" bucket that has read zero for a long time, so a quota
+// view built on it looks healthy and says nothing.
+
+// accountIdentity names the signed-in account.
+type accountIdentity struct {
+	Email     string `json:"email"`
+	AuthID    string `json:"authId"`
+	FirstName string `json:"firstName"`
+	LastName  string `json:"lastName"`
+}
 
 // accountProfile is the subscription side of the quota view.
 type accountProfile struct {
@@ -387,9 +401,7 @@ type accountProfile struct {
 	SubscriptionStatus       string `json:"subscriptionStatus"`
 	IsTeamMember             bool   `json:"isTeamMember"`
 	IsYearlyPlan             bool   `json:"isYearlyPlan"`
-	TrialEligible            bool   `json:"trialEligible"`
 	LastPaymentFailed        bool   `json:"lastPaymentFailed"`
-	PendingCancellationDate  any    `json:"pendingCancellationDate"`
 }
 
 // plan reports the effective plan name, preferring the more specific field.
@@ -402,20 +414,92 @@ func (p accountProfile) plan() string {
 	return "unknown"
 }
 
-// usageBucket is one model family's counters. A nil limit means the plan does
-// not cap that axis, which is not the same as a limit of zero.
-type usageBucket struct {
-	NumRequests      int  `json:"numRequests"`
-	NumRequestsTotal int  `json:"numRequestsTotal"`
-	NumTokens        int  `json:"numTokens"`
-	MaxRequestUsage  *int `json:"maxRequestUsage"`
-	MaxTokenUsage    *int `json:"maxTokenUsage"`
+// modelSpend is one model's share of the billing period.
+type modelSpend struct {
+	Model            string
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	Cents            float64
+	Tier             int
 }
 
-// accountUsage is the usage side of the quota view, keyed by model family.
+// accountUsage is the usage side of the quota view.
 type accountUsage struct {
-	StartOfMonth time.Time
-	Buckets      map[string]usageBucket
+	Models           []modelSpend
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	Cents            float64
+}
+
+// spendLimit is the account's usage-based spending policy.
+type spendLimit struct {
+	NoUsageBasedAllowed bool `json:"noUsageBasedAllowed"`
+	HardLimitDollars    *int `json:"hardLimit"`
+}
+
+// identity reads which account a credential belongs to.
+func (c *cursorClient) identity(ctx context.Context) (accountIdentity, error) {
+	var out accountIdentity
+	err := c.unary(ctx, apiEndpoint, "aiserver.v1.DashboardService/GetMe", struct{}{}, &out)
+	return out, err
+}
+
+// spendLimit reads the usage-based spending policy.
+func (c *cursorClient) spendLimit(ctx context.Context) (spendLimit, error) {
+	var out spendLimit
+	err := c.unary(ctx, apiEndpoint, "aiserver.v1.DashboardService/GetHardLimit", struct{}{}, &out)
+	return out, err
+}
+
+// usage reads this billing period's token and spend totals, per model.
+func (c *cursorClient) usage(ctx context.Context) (accountUsage, error) {
+	// Token counts arrive as strings, so they are decoded through a wire type
+	// rather than straight into int64 fields.
+	var wire struct {
+		Aggregations []struct {
+			ModelIntent      string  `json:"modelIntent"`
+			InputTokens      string  `json:"inputTokens"`
+			OutputTokens     string  `json:"outputTokens"`
+			CacheReadTokens  string  `json:"cacheReadTokens"`
+			CacheWriteTokens string  `json:"cacheWriteTokens"`
+			TotalCents       float64 `json:"totalCents"`
+			Tier             int     `json:"tier"`
+		} `json:"aggregations"`
+		TotalInputTokens      string  `json:"totalInputTokens"`
+		TotalOutputTokens     string  `json:"totalOutputTokens"`
+		TotalCacheReadTokens  string  `json:"totalCacheReadTokens"`
+		TotalCacheWriteTokens string  `json:"totalCacheWriteTokens"`
+		TotalCostCents        float64 `json:"totalCostCents"`
+	}
+
+	var out accountUsage
+	if err := c.unary(ctx, apiEndpoint, "aiserver.v1.DashboardService/GetAggregatedUsageEvents", struct{}{}, &wire); err != nil {
+		return out, err
+	}
+
+	out.InputTokens = atoi64(wire.TotalInputTokens)
+	out.OutputTokens = atoi64(wire.TotalOutputTokens)
+	out.CacheReadTokens = atoi64(wire.TotalCacheReadTokens)
+	out.CacheWriteTokens = atoi64(wire.TotalCacheWriteTokens)
+	out.Cents = wire.TotalCostCents
+
+	out.Models = make([]modelSpend, 0, len(wire.Aggregations))
+	for _, a := range wire.Aggregations {
+		out.Models = append(out.Models, modelSpend{
+			Model:            a.ModelIntent,
+			InputTokens:      atoi64(a.InputTokens),
+			OutputTokens:     atoi64(a.OutputTokens),
+			CacheReadTokens:  atoi64(a.CacheReadTokens),
+			CacheWriteTokens: atoi64(a.CacheWriteTokens),
+			Cents:            a.TotalCents,
+			Tier:             a.Tier,
+		})
+	}
+	return out, nil
 }
 
 // profile reads the account's subscription state.
@@ -425,32 +509,8 @@ func (c *cursorClient) profile(ctx context.Context) (accountProfile, error) {
 	return out, err
 }
 
-// usage reads the account's usage counters.
-func (c *cursorClient) usage(ctx context.Context) (accountUsage, error) {
-	out := accountUsage{Buckets: map[string]usageBucket{}}
-
-	var raw map[string]json.RawMessage
-	if err := c.accountGet(ctx, "/auth/usage", &raw); err != nil {
-		return out, err
-	}
-	for key, value := range raw {
-		if key == "startOfMonth" {
-			var when time.Time
-			if json.Unmarshal(value, &when) == nil {
-				out.StartOfMonth = when
-			}
-			continue
-		}
-		var bucket usageBucket
-		if json.Unmarshal(value, &bucket) == nil {
-			out.Buckets[key] = bucket
-		}
-	}
-	return out, nil
-}
-
-// accountGet performs a plain REST read against the account plane. These
-// endpoints are ordinary JSON over bearer auth, not Connect RPCs.
+// accountGet performs a plain REST read against the account plane, for the
+// handful of reads Cursor still serves that way.
 func (c *cursorClient) accountGet(ctx context.Context, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiEndpoint+path, nil)
 	if err != nil {
@@ -474,4 +534,9 @@ func (c *cursorClient) accountGet(ctx context.Context, path string, out any) err
 		return fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, truncate(string(raw), 200))
 	}
 	return json.Unmarshal(raw, out)
+}
+
+func atoi64(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
 }

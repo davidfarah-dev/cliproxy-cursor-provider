@@ -125,7 +125,30 @@ func contentText(raw json.RawMessage) string {
 
 // completionJSON renders the finished turn. Token counts are the backend's own,
 // read from the frame that closes the turn, not estimated.
+//
+// Reasoning is carried on the message as reasoning_content, the field
+// OpenAI-compatible clients already read for it. Cursor streams it separately
+// from the answer, and dropping it would throw away work the account was
+// billed for: the backend counts reasoning tokens whether or not anyone
+// forwards the text.
 func completionJSON(model, id string, res runResult) []byte {
+	message := map[string]any{"role": "assistant", "content": res.Text}
+	if res.Thinking != "" {
+		message["reasoning_content"] = res.Thinking
+	}
+
+	usage := map[string]any{
+		"prompt_tokens":     res.Usage.Input,
+		"completion_tokens": res.Usage.Output,
+		"total_tokens":      res.Usage.Input + res.Usage.Output,
+	}
+	if res.Usage.Reasoning > 0 {
+		usage["completion_tokens_details"] = map[string]int{"reasoning_tokens": res.Usage.Reasoning}
+	}
+	if res.Usage.CacheRead > 0 {
+		usage["prompt_tokens_details"] = map[string]int{"cached_tokens": res.Usage.CacheRead}
+	}
+
 	raw, _ := json.Marshal(map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -133,14 +156,10 @@ func completionJSON(model, id string, res runResult) []byte {
 		"model":   model,
 		"choices": []map[string]any{{
 			"index":         0,
-			"message":       map[string]string{"role": "assistant", "content": res.Text},
+			"message":       message,
 			"finish_reason": "stop",
 		}},
-		"usage": map[string]int{
-			"prompt_tokens":     res.Usage.Input,
-			"completion_tokens": res.Usage.Output,
-			"total_tokens":      res.Usage.Input + res.Usage.Output,
-		},
+		"usage": usage,
 	})
 	return raw
 }
@@ -165,10 +184,16 @@ func streamChunks(model, id string, res runResult) []map[string]any {
 		})
 		return map[string]any{"Payload": []byte("data: " + string(raw) + "\n\n")}
 	}
-	return []map[string]any{
-		frame(map[string]any{"role": "assistant"}, nil),
+	chunks := []map[string]any{frame(map[string]any{"role": "assistant"}, nil)}
+	// Reasoning precedes the answer, in the order the backend produced it, so a
+	// client that renders reasoning_content sees it before the content it
+	// explains rather than after.
+	if res.Thinking != "" {
+		chunks = append(chunks, frame(map[string]any{"reasoning_content": res.Thinking}, nil))
+	}
+	return append(chunks,
 		frame(map[string]any{"content": res.Text}, nil),
 		frame(map[string]any{}, "stop"),
-		{"Payload": []byte("data: [DONE]\n\n")},
-	}
+		map[string]any{"Payload": []byte("data: [DONE]\n\n")},
+	)
 }
