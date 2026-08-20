@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -665,4 +666,22 @@ func (c *cursorClient) accountGet(ctx context.Context, path string, out any) err
 func atoi64(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n
+}
+
+// parseUUID reads the canonical 8-4-4-4-12 hex form back into its 16 bytes.
+func parseUUID(value string) ([]byte, error) {
+	stripped := strings.ReplaceAll(strings.TrimSpace(value), "-", "")
+	if len(stripped) != 32 {
+		return nil, fmt.Errorf("uuid %q is not 32 hex digits", value)
+	}
+	return hex.DecodeString(stripped)
+}
+
+// formatUUID renders 16 bytes in the canonical form, without re-stamping the
+// version and variant bits: this reverses parseUUID rather than minting an id.
+func formatUUID(b []byte) string {
+	if len(b) != 16 {
+		return ""
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

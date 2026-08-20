@@ -49,20 +49,42 @@ type storedAuth struct {
 	MacMachineID string `json:"mac_machine_id"`
 }
 
-// loginState is the opaque state the host carries between start and poll. It is
-// self-contained so a poll still works after the plugin is reloaded.
+// loginState is the opaque state the host carries between start and poll.
+//
+// It is self-contained, so a poll still works after the plugin is reloaded, and
+// it is *small*, because the host caps the state it will carry at
+// maxLoginStateLength characters and rejects the whole login before it starts
+// if the plugin hands back more. That budget is why the device identity is
+// derived from the verifier rather than stored alongside it: two 64-character
+// ids do not fit, and they do not need to, since they only have to be stable
+// for the life of one login and unique across logins.
 type loginState struct {
-	UUID     string `json:"uuid"`
-	Verifier string `json:"verifier"`
-	// Device identity is minted at start so the account is bound to one device
-	// from its first request.
-	MachineID    string `json:"machine_id"`
-	MacMachineID string `json:"mac_machine_id"`
+	// UUID is the login attempt Cursor knows about.
+	UUID string
+	// Verifier is the PKCE verifier, already base64url encoded.
+	Verifier string
 }
 
+// maxLoginStateLength mirrors the host's own cap (ValidateOAuthState in
+// CLIProxyAPI). Encoding is checked against it in tests, because exceeding it
+// fails the login at the host with a message that says nothing about length.
+const maxLoginStateLength = 128
+
+// encode packs the state into the character set the host accepts: base64url
+// with no padding is exactly [A-Za-z0-9_-], which passes its validator.
+//
+// The two fields are packed as raw bytes rather than marshalled as JSON: the
+// JSON form of the same two values encodes to more than the host will carry.
 func (s loginState) encode() string {
-	raw, _ := json.Marshal(s)
-	return base64.RawURLEncoding.EncodeToString(raw)
+	uuidBytes, err := parseUUID(s.UUID)
+	if err != nil {
+		return ""
+	}
+	verifierBytes, err := base64.RawURLEncoding.DecodeString(s.Verifier)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(append(uuidBytes, verifierBytes...))
 }
 
 func decodeLoginState(encoded string) (loginState, error) {
@@ -71,13 +93,24 @@ func decodeLoginState(encoded string) (loginState, error) {
 	if err != nil {
 		return s, fmt.Errorf("login state is not decodable: %w", err)
 	}
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return s, fmt.Errorf("login state is not readable: %w", err)
-	}
-	if s.UUID == "" || s.Verifier == "" {
+	if len(raw) <= 16 {
 		return s, fmt.Errorf("login state is incomplete")
 	}
+	s.UUID = formatUUID(raw[:16])
+	s.Verifier = base64.RawURLEncoding.EncodeToString(raw[16:])
 	return s, nil
+}
+
+// machineID and macMachineID are the device identity this login binds the
+// account to. They are derived from the verifier, which is unique per login and
+// never leaves this plugin, so they are stable across a reload without being
+// carried in the state.
+func (s loginState) machineID() string    { return deriveDeviceID("machine", s.Verifier) }
+func (s loginState) macMachineID() string { return deriveDeviceID("mac-machine", s.Verifier) }
+
+func deriveDeviceID(purpose, verifier string) string {
+	sum := sha256.Sum256([]byte(purpose + ":" + verifier))
+	return hex.EncodeToString(sum[:])
 }
 
 // startLogin mints a login attempt and returns the URL a person must open.
@@ -96,12 +129,7 @@ func startLogin() (url string, state loginState, err error) {
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	state = loginState{
-		UUID:         newUUID(),
-		Verifier:     verifier,
-		MachineID:    newDeviceID(),
-		MacMachineID: newDeviceID(),
-	}
+	state = loginState{UUID: newUUID(), Verifier: verifier}
 
 	return fmt.Sprintf(
 		"%s/loginDeepControl?challenge=%s&uuid=%s&mode=login&supportsSelectedTeamLogin=true",
@@ -167,8 +195,8 @@ func pollLogin(ctx context.Context, client *http.Client, state loginState) (poll
 		AccessToken:  body.AccessToken,
 		RefreshToken: body.RefreshToken,
 		AuthID:       body.AuthID,
-		MachineID:    state.MachineID,
-		MacMachineID: state.MacMachineID,
+		MachineID:    state.machineID(),
+		MacMachineID: state.macMachineID(),
 	}, nil
 }
 

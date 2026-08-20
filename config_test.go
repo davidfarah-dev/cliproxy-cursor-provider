@@ -137,8 +137,28 @@ func TestLoginChallengeMatchesVerifier(t *testing.T) {
 	if back.Verifier != state.Verifier || back.UUID != state.UUID {
 		t.Error("login state did not survive the round trip")
 	}
-	if back.MachineID == "" || back.MachineID == back.MacMachineID {
+	if back.machineID() == "" || back.machineID() == back.macMachineID() {
 		t.Error("login must mint two distinct device ids")
+	}
+	if back.machineID() != state.machineID() {
+		t.Error("device identity must be stable across the round trip, or the account binds to one device at start and a different one at poll")
+	}
+
+	// The host refuses the whole login before it starts if the state it is
+	// asked to carry is longer than its own cap or uses a character outside
+	// [A-Za-z0-9-_.], and the message it returns says only "invalid oauth
+	// state". Both properties are checked here because neither is visible from
+	// this side at runtime.
+	encoded := state.encode()
+	if len(encoded) > maxLoginStateLength {
+		t.Errorf("encoded state is %d characters, over the host's cap of %d", len(encoded), maxLoginStateLength)
+	}
+	for _, r := range encoded {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			t.Fatalf("encoded state contains %q, which the host rejects", r)
+		}
 	}
 }
 
