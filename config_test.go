@@ -141,3 +141,37 @@ func TestLoginChallengeMatchesVerifier(t *testing.T) {
 		t.Error("login must mint two distinct device ids")
 	}
 }
+
+// A marker auth file names the provider but carries no tokens. The credential
+// then has to come from config, or the auth serves nothing and the host reports
+// "no auth available" for models it just listed.
+func TestResolveCredentialFallsBackToConfig(t *testing.T) {
+	t.Cleanup(func() { current = config{} })
+
+	marker := []byte(`{"type":"cursor"}`)
+
+	if _, err := resolveCredential(marker); err == nil {
+		t.Fatal("a marker file with no configured token must refuse, not return an empty credential")
+	}
+
+	if err := applyConfig(reconfigureBody("access_token: \"configured-token\"\n")); err != nil {
+		t.Fatalf("applyConfig: %v", err)
+	}
+	got, err := resolveCredential(marker)
+	if err != nil {
+		t.Fatalf("resolveCredential: %v", err)
+	}
+	if got.AccessToken != "configured-token" {
+		t.Errorf("access token = %q; want the configured one", got.AccessToken)
+	}
+
+	// A signed-in record carries its own token and must win over config.
+	signedIn := []byte(`{"type":"cursor","access_token":"signed-in-token","refresh_token":"r"}`)
+	got, err = resolveCredential(signedIn)
+	if err != nil {
+		t.Fatalf("resolveCredential: %v", err)
+	}
+	if got.AccessToken != "signed-in-token" {
+		t.Errorf("access token = %q; a signed-in record must take precedence over config", got.AccessToken)
+	}
+}

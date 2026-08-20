@@ -110,6 +110,23 @@ func applyConfig(body []byte) error {
 	return nil
 }
 
+// resolveCredential picks the credential that serves a call.
+//
+// The host passes the auth record its scheduler selected. That record carries
+// its own tokens when it came from a sign-in, and carries none when it is the
+// marker file a headless install drops in to name the provider; in that case
+// the configured token is the credential. With neither, this refuses rather
+// than issuing a request that cannot be authenticated.
+func resolveCredential(storageJSON []byte) (storedAuth, error) {
+	if stored, err := decodeStoredAuth(storageJSON); err == nil && stored.AccessToken != "" {
+		return stored, nil
+	}
+	if configured, ok := snapshot().credential(); ok {
+		return configured, nil
+	}
+	return storedAuth{}, errNoCredential
+}
+
 // clientFor builds a protocol client for one credential.
 func clientFor(stored storedAuth) *cursorClient {
 	return newCursorClient(stored.AccessToken, stored.MachineID, stored.MacMachineID, snapshot().timeout())

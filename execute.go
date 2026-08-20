@@ -29,13 +29,9 @@ func execute(body []byte, stream bool) []byte {
 	// The credential rides with the request: the host passes the auth record the
 	// scheduler picked. A configured token stands in for headless installs that
 	// never signed in.
-	stored, err := decodeStoredAuth(req.StorageJSON)
+	stored, err := resolveCredential(req.StorageJSON)
 	if err != nil {
-		configured, ok := snapshot().credential()
-		if !ok {
-			return errorEnvelope("not_configured", errNoCredential.Error())
-		}
-		stored = configured
+		return errorEnvelope("not_configured", err.Error())
 	}
 	rememberCredential(stored)
 

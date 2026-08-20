@@ -31,11 +31,9 @@ func modelsForAuth(body []byte) []byte {
 	}
 	_ = json.Unmarshal(body, &req)
 
-	stored, err := decodeStoredAuth(req.StorageJSON)
+	stored, err := resolveCredential(req.StorageJSON)
 	if err != nil {
-		// Fall back to a configured token so a headless install still lists
-		// models; with neither, this returns an empty catalog.
-		return okEnvelope(pluginapi.ModelResponse{Provider: pluginID, Models: configuredModels()})
+		return okEnvelope(pluginapi.ModelResponse{Provider: pluginID, Models: []pluginapi.ModelInfo{}})
 	}
 	rememberCredential(stored)
 	return okEnvelope(pluginapi.ModelResponse{Provider: pluginID, Models: catalogFor(stored)})
