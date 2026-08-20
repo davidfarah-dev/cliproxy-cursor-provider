@@ -7,13 +7,52 @@ package main
 //	  go test -run TestLive -v
 
 import (
-	"encoding/base64"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
+
+// liveCompletion posts to the plugin's own loopback endpoint, which is the path
+// the gateway serves this provider through. Testing anything else would test a
+// route no request takes.
+func liveCompletion(t *testing.T, model string, prompt string, stream bool) []byte {
+	t.Helper()
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatalf("loopback endpoint: %v", err)
+	}
+	body, _ := json.Marshal(map[string]any{
+		"model":    model,
+		"messages": []map[string]string{{"role": "user", "content": prompt}},
+		"stream":   stream,
+	})
+	req, err := http.NewRequest(http.MethodPost, endpoint.baseURL()+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+endpoint.keyFor(""))
+
+	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	if err != nil {
+		t.Fatalf("loopback request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read loopback response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("loopback returned %d: %s", resp.StatusCode, raw)
+	}
+	return raw
+}
 
 // configure feeds the plugin a real credential the way the host would.
 func configure(t *testing.T) {
@@ -65,22 +104,7 @@ func TestLiveChatCompletion(t *testing.T) {
 	configure(t)
 
 	const model = "composer-2.5"
-	payload, _ := json.Marshal(map[string]any{
-		"model":    model,
-		"messages": []map[string]string{{"role": "user", "content": "Reply with exactly: pong"}},
-	})
-	body, _ := json.Marshal(map[string]any{"Model": model, "Payload": payload})
-
-	res := decode(t, execute(body, false))
-	// Payload is base64 in JSON because it is []byte on the Go side.
-	encoded, ok := res["Payload"].(string)
-	if !ok {
-		t.Fatalf("no Payload in result: %+v", res)
-	}
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		t.Fatalf("decode payload: %v", err)
-	}
+	raw := liveCompletion(t, model, "Reply with exactly: pong", false)
 
 	var completion struct {
 		Choices []struct {
@@ -155,24 +179,8 @@ func TestLiveThinkingReachesTheClient(t *testing.T) {
 	// reasoning on a thinking model and would make this test pass or fail on
 	// the question rather than on the plumbing.
 	const model = "gpt-5.6-sol-high"
-	payload, _ := json.Marshal(map[string]any{
-		"model": model,
-		"messages": []map[string]string{{
-			"role":    "user",
-			"content": "Find the smallest positive integer n such that n! has exactly 100 trailing zeros in base 10. Show your reasoning.",
-		}},
-	})
-	body, _ := json.Marshal(map[string]any{"Model": model, "Payload": payload})
-
-	res := decode(t, execute(body, false))
-	encoded, ok := res["Payload"].(string)
-	if !ok {
-		t.Fatalf("no Payload in result: %+v", res)
-	}
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		t.Fatalf("decode payload: %v", err)
-	}
+	const prompt = "Find the smallest positive integer n such that n! has exactly 100 trailing zeros in base 10. Show your reasoning."
+	raw := liveCompletion(t, model, prompt, false)
 
 	var completion struct {
 		Choices []struct {
@@ -208,20 +216,18 @@ func TestLiveThinkingReachesTheClient(t *testing.T) {
 	}
 
 	// Streaming must carry it too, or the same answer loses its reasoning
-	// depending only on how it was requested.
-	streamRes := decode(t, execute(body, true))
-	chunks, _ := streamRes["chunks"].([]any)
-	var sawReasoning bool
-	for _, chunk := range chunks {
-		entry, _ := chunk.(map[string]any)
-		encodedChunk, _ := entry["Payload"].(string)
-		decodedChunk, _ := base64.StdEncoding.DecodeString(encodedChunk)
-		if strings.Contains(string(decodedChunk), "reasoning_content") {
-			sawReasoning = true
-		}
+	// depending only on how it was requested. The stream must also carry a
+	// usage frame, because that frame is the only thing the gateway can account
+	// a streamed request from.
+	stream := string(liveCompletion(t, model, prompt, true))
+	if !strings.Contains(stream, "reasoning_content") {
+		t.Error("no reasoning_content in the streamed frames")
 	}
-	if !sawReasoning {
-		t.Error("no reasoning_content in the streamed chunks")
+	if !strings.Contains(stream, `"usage"`) {
+		t.Error("no usage frame in the streamed frames; the gateway would record this request with no tokens")
+	}
+	if !strings.HasSuffix(stream, "data: [DONE]\n\n") {
+		t.Errorf("stream does not end with [DONE]: %q", truncateForLog(stream, 200))
 	}
 }
 

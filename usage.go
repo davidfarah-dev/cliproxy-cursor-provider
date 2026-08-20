@@ -43,13 +43,13 @@ var (
 )
 
 func recordUsage(body []byte) {
-	var req struct {
-		Record pluginapi.UsageRecord `json:"Record"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	// The host sends the record as the request body itself, not wrapped in a
+	// field. Decoding it as a wrapper yields a zero record every time, which is
+	// what kept this table empty.
+	var record pluginapi.UsageRecord
+	if err := json.Unmarshal(body, &record); err != nil {
 		return
 	}
-	record := req.Record
 	if record.Model == "" {
 		return
 	}

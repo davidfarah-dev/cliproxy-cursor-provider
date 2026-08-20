@@ -2,11 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"net/http"
+	"errors"
 	"strings"
 	"time"
-
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
 // chatRequest is the subset of the chat-completions body this plugin honours.
@@ -20,33 +18,21 @@ type chatMessage struct {
 	Content json.RawMessage `json:"content"`
 }
 
-func execute(body []byte, stream bool) []byte {
-	var req pluginapi.ExecutorRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		return errorEnvelope("invalid_request", "decode executor request: "+err.Error())
-	}
-
-	// The credential rides with the request: the host passes the auth record the
-	// scheduler picked. A configured token stands in for headless installs that
-	// never signed in.
-	stored, err := resolveCredential(req.StorageJSON)
-	if err != nil {
-		return errorEnvelope("not_configured", err.Error())
-	}
+// runChat runs one turn for a credential and returns the model name to echo,
+// the completion id, and the result.
+//
+// The reply names the model the client asked for, not the one an alias resolved
+// to, so an alias is invisible to the caller.
+func runChat(stored storedAuth, chat chatRequest, requestedModel string) (string, string, runResult, error) {
 	rememberCredential(stored)
 
-	var chat chatRequest
-	if err := json.Unmarshal(req.Payload, &chat); err != nil {
-		return errorEnvelope("invalid_request", "decode chat-completions payload: "+err.Error())
-	}
-
-	requested := req.Model
+	requested := strings.TrimSpace(requestedModel)
 	if requested == "" {
 		requested = chat.Model
 	}
 	prompt := flattenMessages(chat.Messages)
 	if prompt == "" {
-		return errorEnvelope("invalid_request", "no prompt content in messages")
+		return "", "", runResult{}, errors.New("no prompt content in messages")
 	}
 
 	ctx, cancel := requestContext(snapshot().timeout())
@@ -54,22 +40,9 @@ func execute(body []byte, stream bool) []byte {
 
 	res, err := clientFor(stored).run(ctx, resolveModel(requested), prompt)
 	if err != nil {
-		return errorEnvelope("upstream_error", err.Error())
+		return "", "", runResult{}, err
 	}
-
-	// The reply names the model the client asked for, not the one an alias
-	// resolved to, so an alias is invisible to the caller.
-	id := "chatcmpl-" + newUUID()
-	if !stream {
-		return okEnvelope(pluginapi.ExecutorResponse{
-			Payload: completionJSON(requested, id, res),
-			Headers: http.Header{"Content-Type": []string{"application/json"}},
-		})
-	}
-	return okEnvelope(map[string]any{
-		"headers": http.Header{"Content-Type": []string{"text/event-stream"}},
-		"chunks":  streamChunks(requested, id, res),
-	})
+	return requested, "chatcmpl-" + newUUID(), res, nil
 }
 
 // flattenMessages collapses an OpenAI message array into a single prompt. The
@@ -137,18 +110,6 @@ func completionJSON(model, id string, res runResult) []byte {
 		message["reasoning_content"] = res.Thinking
 	}
 
-	usage := map[string]any{
-		"prompt_tokens":     res.Usage.Input,
-		"completion_tokens": res.Usage.Output,
-		"total_tokens":      res.Usage.Input + res.Usage.Output,
-	}
-	if res.Usage.Reasoning > 0 {
-		usage["completion_tokens_details"] = map[string]int{"reasoning_tokens": res.Usage.Reasoning}
-	}
-	if res.Usage.CacheRead > 0 {
-		usage["prompt_tokens_details"] = map[string]int{"cached_tokens": res.Usage.CacheRead}
-	}
-
 	raw, _ := json.Marshal(map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -159,41 +120,73 @@ func completionJSON(model, id string, res runResult) []byte {
 			"message":       message,
 			"finish_reason": "stop",
 		}},
-		"usage": usage,
+		"usage": usageBlock(res.Usage),
 	})
 	return raw
 }
 
-// streamChunks renders the answer as SSE. The host's executor interface takes
-// its chunks in one batch, so this replays a finished run rather than emitting
-// live deltas: the response is correct, the timing is not incremental. That is
-// a limit of the host interface, not of the backend, which does stream.
-func streamChunks(model, id string, res runResult) []map[string]any {
-	created := time.Now().Unix()
-	frame := func(delta map[string]any, finish any) map[string]any {
-		raw, _ := json.Marshal(map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []map[string]any{{
-				"index":         0,
-				"delta":         delta,
-				"finish_reason": finish,
-			}},
-		})
-		return map[string]any{"Payload": []byte("data: " + string(raw) + "\n\n")}
+// usageBlock renders what the backend reported for one turn. The gateway reads
+// this to account for the request, so every bucket the backend gives is passed
+// through under the name the gateway parses.
+func usageBlock(u tokenUsage) map[string]any {
+	block := map[string]any{
+		"prompt_tokens":     u.Input,
+		"completion_tokens": u.Output,
+		"total_tokens":      u.Input + u.Output,
 	}
-	chunks := []map[string]any{frame(map[string]any{"role": "assistant"}, nil)}
+	if u.Reasoning > 0 {
+		block["completion_tokens_details"] = map[string]int{"reasoning_tokens": u.Reasoning}
+	}
+	if u.CacheRead > 0 || u.CacheWrite > 0 {
+		details := map[string]int{}
+		if u.CacheRead > 0 {
+			details["cached_tokens"] = u.CacheRead
+		}
+		if u.CacheWrite > 0 {
+			details["cache_write_tokens"] = u.CacheWrite
+		}
+		block["prompt_tokens_details"] = details
+	}
+	return block
+}
+
+// streamFrames renders the answer as SSE frames.
+//
+// The backend does stream, and the turn is already finished by the time it can
+// be rendered here, so this replays a completed run: the response is correct,
+// the timing is not incremental.
+func streamFrames(model, id string, res runResult) [][]byte {
+	created := time.Now().Unix()
+	frame := func(body map[string]any) []byte {
+		body["id"] = id
+		body["object"] = "chat.completion.chunk"
+		body["created"] = created
+		body["model"] = model
+		raw, _ := json.Marshal(body)
+		return []byte("data: " + string(raw) + "\n\n")
+	}
+	delta := func(d map[string]any, finish any) []byte {
+		return frame(map[string]any{"choices": []map[string]any{{
+			"index":         0,
+			"delta":         d,
+			"finish_reason": finish,
+		}}})
+	}
+
+	frames := [][]byte{delta(map[string]any{"role": "assistant"}, nil)}
 	// Reasoning precedes the answer, in the order the backend produced it, so a
 	// client that renders reasoning_content sees it before the content it
 	// explains rather than after.
 	if res.Thinking != "" {
-		chunks = append(chunks, frame(map[string]any{"reasoning_content": res.Thinking}, nil))
+		frames = append(frames, delta(map[string]any{"reasoning_content": res.Thinking}, nil))
 	}
-	return append(chunks,
-		frame(map[string]any{"content": res.Text}, nil),
-		frame(map[string]any{}, "stop"),
-		map[string]any{"Payload": []byte("data: [DONE]\n\n")},
+	frames = append(frames,
+		delta(map[string]any{"content": res.Text}, nil),
+		delta(map[string]any{}, "stop"),
+		// A usage frame, the way include_usage renders one. Without it the
+		// gateway records the request with no tokens against it.
+		frame(map[string]any{"choices": []map[string]any{}, "usage": usageBlock(res.Usage)}),
+		[]byte("data: [DONE]\n\n"),
 	)
+	return frames
 }

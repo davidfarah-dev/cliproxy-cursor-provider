@@ -1,0 +1,194 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+)
+
+// The endpoint speaks for a paid account. Anything that reaches it without the
+// key this plugin minted must be turned away before a credential is resolved.
+func TestLoopbackRefusesAKeyItDidNotMint(t *testing.T) {
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatalf("loopback endpoint: %v", err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	for name, key := range map[string]string{
+		"no key at all":      "",
+		"no account half":    endpoint.secret,
+		"a forged secret":    strings.Repeat("a", len(endpoint.secret)) + ".lab",
+		"a truncated key":    endpoint.secret[:len(endpoint.secret)-1] + ".lab",
+		"an empty secret":    ".lab",
+		"someone else's key": "0123456789abcdef.lab",
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, errReq := http.NewRequest(http.MethodPost, endpoint.baseURL()+"/chat/completions",
+				strings.NewReader(`{"model":"composer-2.5","messages":[{"role":"user","content":"hi"}]}`))
+			if errReq != nil {
+				t.Fatalf("build request: %v", errReq)
+			}
+			if key != "" {
+				req.Header.Set("Authorization", "Bearer "+key)
+			}
+			resp, errDo := client.Do(req)
+			if errDo != nil {
+				t.Fatalf("request: %v", errDo)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("status = %d; want 401 for %s", resp.StatusCode, name)
+			}
+		})
+	}
+}
+
+// The account half of the key is how a request that arrives here says which
+// signed-in account the scheduler picked, so it has to survive the round trip
+// intact, including ids that carry the separator this key format uses.
+func TestLoopbackKeyNamesTheAccount(t *testing.T) {
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatalf("loopback endpoint: %v", err)
+	}
+	for _, authID := range []string{"lab", "user@example.com", "id.with.dots", "0"} {
+		got, ok := endpoint.authIDFromKey(endpoint.keyFor(authID))
+		if !ok {
+			t.Fatalf("key for %q was rejected by its own endpoint", authID)
+		}
+		if got != authID {
+			t.Errorf("round trip of %q gave %q", authID, got)
+		}
+	}
+	// An unnamed account is the config credential, filed under the same key
+	// rememberCredential uses for it.
+	if got, _ := endpoint.authIDFromKey(endpoint.keyFor("")); got != configuredAuthID {
+		t.Errorf("empty auth id resolved to %q; want %q", got, configuredAuthID)
+	}
+}
+
+// A streamed request is accounted for from a usage frame and nothing else, so
+// the frames have to carry one in the shape the gateway parses.
+func TestStreamFramesCarryUsageTheGatewayReads(t *testing.T) {
+	res := runResult{
+		Text:     "pong",
+		Thinking: "thinking about pong",
+		Usage:    tokenUsage{Input: 1200, Output: 34, CacheRead: 900, CacheWrite: 12, Reasoning: 7},
+	}
+	frames := streamFrames("composer-2.5", "chatcmpl-test", res)
+	if len(frames) == 0 {
+		t.Fatal("no frames")
+	}
+	if got := string(frames[len(frames)-1]); got != "data: [DONE]\n\n" {
+		t.Errorf("last frame = %q; want the terminal [DONE]", got)
+	}
+
+	var usage map[string]any
+	for _, frame := range frames {
+		body := strings.TrimSuffix(strings.TrimPrefix(string(frame), "data: "), "\n\n")
+		if body == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Usage map[string]any `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(body), &chunk); err != nil {
+			t.Fatalf("frame is not JSON: %v (%s)", err, body)
+		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage
+		}
+	}
+	if usage == nil {
+		t.Fatal("no usage frame; the gateway would record this request with no tokens against it")
+	}
+	// These are the field names the gateway looks for. Renaming any of them
+	// silently drops that bucket from the record it publishes.
+	for field, want := range map[string]float64{
+		"prompt_tokens": 1200, "completion_tokens": 34, "total_tokens": 1234,
+	} {
+		if got, _ := usage[field].(float64); got != want {
+			t.Errorf("usage[%q] = %v; want %v", field, usage[field], want)
+		}
+	}
+	prompt, _ := usage["prompt_tokens_details"].(map[string]any)
+	if got, _ := prompt["cached_tokens"].(float64); got != 900 {
+		t.Errorf("cached_tokens = %v; want 900", prompt["cached_tokens"])
+	}
+	if got, _ := prompt["cache_write_tokens"].(float64); got != 12 {
+		t.Errorf("cache_write_tokens = %v; want 12", prompt["cache_write_tokens"])
+	}
+	completion, _ := usage["completion_tokens_details"].(map[string]any)
+	if got, _ := completion["reasoning_tokens"].(float64); got != 7 {
+		t.Errorf("reasoning_tokens = %v; want 7", completion["reasoning_tokens"])
+	}
+}
+
+// The host hands usage.handle the record as the request body itself. Decoding
+// it as a field of a wrapper yields a zero record every time, which is silent:
+// the table just stays empty forever.
+func TestUsageHandleDecodesTheShapeTheHostSends(t *testing.T) {
+	t.Cleanup(func() {
+		usageMu.Lock()
+		usageTotal = map[string]*modelUsage{}
+		usageMu.Unlock()
+	})
+
+	body, err := json.Marshal(pluginapi.UsageRecord{
+		Provider: pluginID,
+		Model:    "composer-2.5",
+		Detail:   pluginapi.UsageDetail{InputTokens: 4242, OutputTokens: 77, TotalTokens: 4319},
+	})
+	if err != nil {
+		t.Fatalf("marshal record: %v", err)
+	}
+	recordUsage(body)
+
+	observed := gatewayUsage()
+	if len(observed) != 1 {
+		t.Fatalf("gatewayUsage recorded %d models; want 1", len(observed))
+	}
+	if observed[0].Model != "composer-2.5" {
+		t.Errorf("model = %q", observed[0].Model)
+	}
+	if observed[0].Usage.Requests != 1 {
+		t.Errorf("requests = %d; want 1", observed[0].Usage.Requests)
+	}
+	if observed[0].Usage.InputTokens != 4242 || observed[0].Usage.OutputTokens != 77 {
+		t.Errorf("tokens = %d/%d; want 4242/77", observed[0].Usage.InputTokens, observed[0].Usage.OutputTokens)
+	}
+}
+
+// Without base_url the gateway has no executor for this provider at all, so an
+// auth record that omits it can serve nothing while looking valid.
+func TestAuthDataAdvertisesTheLoopback(t *testing.T) {
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatalf("loopback endpoint: %v", err)
+	}
+	auth, err := authData(storedAuth{AccessToken: "token-value", AuthID: "acct-1"})
+	if err != nil {
+		t.Fatalf("authData: %v", err)
+	}
+	if auth.Attributes["base_url"] != endpoint.baseURL() {
+		t.Errorf("base_url = %q; want %q", auth.Attributes["base_url"], endpoint.baseURL())
+	}
+	if !strings.HasPrefix(auth.Attributes["base_url"], "http://127.0.0.1:") {
+		t.Errorf("base_url is not loopback: %q", auth.Attributes["base_url"])
+	}
+	account, ok := endpoint.authIDFromKey(auth.Attributes["api_key"])
+	if !ok {
+		t.Fatal("the api_key on the auth record is not one this endpoint accepts")
+	}
+	if account != "acct-1" {
+		t.Errorf("api_key names %q; want acct-1", account)
+	}
+	if strings.Contains(auth.Attributes["api_key"], "token-value") {
+		t.Error("the api_key carries the account credential")
+	}
+}

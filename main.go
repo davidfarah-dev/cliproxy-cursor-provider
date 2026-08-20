@@ -192,19 +192,9 @@ func handleMethod(method string, body []byte) []byte {
 	case pluginabi.MethodAuthRefresh:
 		return authRefresh(body)
 
-	// Executor.
-	case pluginabi.MethodExecutorIdentifier:
-		return okEnvelope(map[string]string{"identifier": pluginID})
-	case pluginabi.MethodExecutorExecute:
-		return execute(body, false)
-	case pluginabi.MethodExecutorExecuteStream:
-		return execute(body, true)
-	case pluginabi.MethodExecutorCountTokens:
-		// The backend reports counts only when a turn ends, so there is no
-		// pre-flight estimate to give. Refuse to invent one.
-		return okEnvelope(pluginapi.ExecutorResponse{Payload: []byte(`{"total_tokens":0}`)})
-
-	// Usage observation.
+	// Usage observation. The gateway serves this provider through its own
+	// OpenAI-compatible executor (see loopback.go), so a record for this
+	// plugin's own traffic arrives here like any other provider's.
 	case pluginabi.MethodUsageHandle:
 		recordUsage(body)
 		return okEnvelope(map[string]any{})
@@ -238,15 +228,11 @@ func registration() map[string]any {
 			},
 		},
 		"capabilities": map[string]any{
-			"model_registrar":         true,
-			"model_provider":          true,
-			"auth_provider":           true,
-			"executor":                true,
-			"executor_model_scope":    pluginapi.ExecutorModelScopeBoth,
-			"executor_input_formats":  []string{"chat-completions"},
-			"executor_output_formats": []string{"chat-completions"},
-			"usage_plugin":            true,
-			"management_api":          true,
+			"model_registrar": true,
+			"model_provider":  true,
+			"auth_provider":   true,
+			"usage_plugin":    true,
+			"management_api":  true,
 		},
 	}
 }
@@ -295,10 +281,14 @@ func authLoginPoll(body []byte) []byte {
 		})
 	}
 
+	auth, err := authData(stored)
+	if err != nil {
+		return errorEnvelope("endpoint_unavailable", err.Error())
+	}
 	return okEnvelope(pluginapi.AuthLoginPollResponse{
 		Status:  pluginapi.AuthLoginStatusSuccess,
 		Message: "signed in to Cursor",
-		Auth:    authData(stored),
+		Auth:    auth,
 	})
 }
 
@@ -324,8 +314,12 @@ func authRefresh(body []byte) []byte {
 	if err != nil {
 		return errorEnvelope("refresh_failed", err.Error())
 	}
+	auth, err := authData(refreshed)
+	if err != nil {
+		return errorEnvelope("endpoint_unavailable", err.Error())
+	}
 	return okEnvelope(pluginapi.AuthRefreshResponse{
-		Auth: authData(refreshed),
+		Auth: auth,
 		// Cursor's session tokens run about 60 days; refreshing daily keeps one
 		// well clear of expiry without polling the account plane hard.
 		NextRefreshAfter: time.Now().Add(24 * time.Hour).UTC(),
@@ -353,12 +347,25 @@ func authParse(body []byte) []byte {
 			stored = configured
 		}
 	}
-	return okEnvelope(pluginapi.AuthParseResponse{Handled: true, Auth: authData(stored)})
+	auth, err := authData(stored)
+	if err != nil {
+		return errorEnvelope("endpoint_unavailable", err.Error())
+	}
+	return okEnvelope(pluginapi.AuthParseResponse{Handled: true, Auth: auth})
 }
 
 // authData renders a stored credential as the host's auth record.
-func authData(stored storedAuth) pluginapi.AuthData {
+//
+// It fails rather than returning a record without a base_url: without one the
+// gateway has no executor for this provider at all, and a record that looks
+// valid but can serve nothing is worse than a loud refusal.
+func authData(stored storedAuth) (pluginapi.AuthData, error) {
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		return pluginapi.AuthData{}, err
+	}
 	stored.Type = pluginID
+	rememberCredential(stored)
 	raw, _ := json.Marshal(stored)
 
 	id := stored.AuthID
@@ -379,7 +386,15 @@ func authData(stored storedAuth) pluginapi.AuthData {
 			"type":         pluginID,
 			"access_token": stored.AccessToken,
 		},
-	}
+		// base_url is what binds this provider to the gateway's own
+		// OpenAI-compatible executor, which is the only executor that records
+		// usage. api_key names this account on that endpoint, so a request
+		// arriving there is served with the credential the scheduler picked.
+		Attributes: map[string]string{
+			"base_url": endpoint.baseURL(),
+			"api_key":  endpoint.keyFor(stored.AuthID),
+		},
+	}, nil
 }
 
 func decodeStoredAuth(raw []byte) (storedAuth, error) {

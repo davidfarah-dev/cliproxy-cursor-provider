@@ -138,12 +138,30 @@ answering an easy question returns no reasoning at all and `reasoning_tokens: 0`
 same build, `gpt-5.6-sol-high` produced 87 thinking deltas and 98 reasoning tokens on a hard
 arithmetic problem, and zero on a riddle. If you are testing this path, ask something hard.
 
+## How requests are served, and why that matters for accounting
+
+The gateway records usage only for requests its own executors serve. A plugin executor is not one
+of them: the plugin host never publishes a usage record, so a provider served over the executor ABI
+is missing from `/v0/management/usage-queue` and from everything downstream of it, including
+per-key attribution and any dashboard reading that queue.
+
+So this plugin does not register an executor. It serves inference over a loopback
+OpenAI-compatible endpoint of its own, bound to `127.0.0.1` on an ephemeral port and guarded by a
+key minted at startup, and it puts that endpoint in the auth record's `base_url`. The gateway then
+routes the provider through its own OpenAI-compatible executor, which reads the `usage` block off
+each response and records it like any other provider's traffic. The account half of the key names
+which signed-in account a request belongs to, so several Cursor accounts stay separately routed.
+
+Two things follow. Requests are counted: they appear in the usage queue with real input, output,
+cached and reasoning token counts, and in this plugin's own quota page. And the models work from
+any client protocol the gateway speaks, not only chat-completions, because the translation happens
+upstream of this plugin: `/v1/messages` and the rest reach Cursor models unchanged.
+
 ## Limitations
 
-- **Streaming is replayed, not live.** The backend streams token by token, but CLIProxyAPI's
-  plugin executor interface returns its chunks in one batch, so a `stream: true` request runs to
-  completion and is then re-emitted as SSE. The response is correct; the timing is not
-  incremental. This is a host interface limit, not a protocol one.
+- **Streaming is replayed, not live.** The backend streams token by token, but a turn is
+  assembled before it is rendered, so a `stream: true` request runs to completion and is then
+  re-emitted as SSE. The response is correct; the timing is not incremental.
 - **No tool calling.** OpenAI-style `tools` / `tool_choice` are not forwarded. The backend runs its
   own agent loop and asks the *client* to execute tools; this plugin never answers those requests,
   so nothing is executed on the machine serving the gateway. A model that asks for a tool anyway
