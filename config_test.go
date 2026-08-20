@@ -1,0 +1,79 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+)
+
+// reconfigureBody builds the request the host actually sends with
+// plugin.reconfigure: the plugin's YAML block from config.yaml, base64-encoded
+// under config_yaml. Captured from a running CLIProxyAPI v7.2.137.
+func reconfigureBody(yamlBlock string) []byte {
+	body, _ := json.Marshal(map[string]string{
+		"config_yaml": base64.StdEncoding.EncodeToString([]byte(yamlBlock)),
+	})
+	return body
+}
+
+func TestApplyConfigReadsHostYAML(t *testing.T) {
+	t.Cleanup(func() { current, client = config{}, nil })
+
+	// Byte-for-byte the shape config.yaml produces, including the keys the host
+	// adds and this plugin does not own.
+	if err := applyConfig(reconfigureBody(`enabled: true
+priority: 1
+access_token: "eyJhbGciOiJIUzI1NiJ9.test.signature"
+machine_id: "6bd09ad4a61cc21168a1aa1ee1b20fe8d"
+mac_machine_id: "a6b9b0e9caf28377b69fcb41f95332d0"
+timeout_seconds: 900
+`)); err != nil {
+		t.Fatalf("applyConfig: %v", err)
+	}
+
+	got := snapshot()
+	if got.AccessToken != "eyJhbGciOiJIUzI1NiJ9.test.signature" {
+		t.Errorf("access_token = %q; the host's config_yaml was not parsed", got.AccessToken)
+	}
+	if got.MachineID != "6bd09ad4a61cc21168a1aa1ee1b20fe8d" {
+		t.Errorf("machine_id = %q", got.MachineID)
+	}
+	if got.MacMachineID != "a6b9b0e9caf28377b69fcb41f95332d0" {
+		t.Errorf("mac_machine_id = %q", got.MacMachineID)
+	}
+	if got.timeout().Seconds() != 900 {
+		t.Errorf("timeout = %v; want 900s", got.timeout())
+	}
+}
+
+// A reconfigure the plugin cannot read must say so rather than quietly leaving
+// the plugin with no credential, which is how the empty model list hid.
+func TestApplyConfigRefusesUnreadable(t *testing.T) {
+	t.Cleanup(func() { current, client = config{}, nil })
+
+	for _, tc := range []struct{ name, body string }{
+		{"not json", "this is not json"},
+		{"no config_yaml", `{"config":{"access_token":"x"}}`},
+		{"config_yaml not yaml", `{"config_yaml":"` +
+			base64.StdEncoding.EncodeToString([]byte("\tnot: [valid")) + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := applyConfig([]byte(tc.body)); err == nil {
+				t.Fatal("applyConfig accepted an unreadable reconfigure")
+			}
+			if snapshot().AccessToken != "" {
+				t.Fatal("a rejected reconfigure still changed the credential")
+			}
+		})
+	}
+}
+
+// The default timeout applies only when the host supplies none.
+func TestTimeoutDefault(t *testing.T) {
+	if got := (config{}).timeout(); got != defaultTimeout {
+		t.Errorf("unset timeout = %v; want %v", got, defaultTimeout)
+	}
+	if got := (config{Timeout: 30}).timeout().Seconds(); got != 30 {
+		t.Errorf("timeout = %v; want 30", got)
+	}
+}

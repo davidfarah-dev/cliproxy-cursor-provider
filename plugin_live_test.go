@@ -9,6 +9,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 )
@@ -20,13 +21,13 @@ func configure(t *testing.T) {
 	if token == "" {
 		t.Skip("CURSOR_ACCESS_TOKEN unset; skipping live test")
 	}
-	body, _ := json.Marshal(map[string]any{"config": map[string]any{
-		"access_token":    token,
-		"machine_id":      os.Getenv("CURSOR_MACHINE_ID"),
-		"mac_machine_id":  os.Getenv("CURSOR_MAC_MACHINE_ID"),
-		"timeout_seconds": 180,
-	}})
-	applyConfig(body)
+	// Configure through the same envelope the host uses, so this exercises the
+	// real path rather than a shape convenient to the test.
+	block := fmt.Sprintf("access_token: %q\nmachine_id: %q\nmac_machine_id: %q\ntimeout_seconds: 180\n",
+		token, os.Getenv("CURSOR_MACHINE_ID"), os.Getenv("CURSOR_MAC_MACHINE_ID"))
+	if err := applyConfig(reconfigureBody(block)); err != nil {
+		t.Fatalf("applyConfig: %v", err)
+	}
 }
 
 // decode unwraps the plugin's reply envelope, failing the test on a refusal.

@@ -52,10 +52,14 @@ import "C"
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
+
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -109,17 +113,18 @@ func errorEnvelope(code, message string) []byte {
 
 // ---------- configuration ----------
 
-// config holds the plugin-owned fields from plugins.configs.cursor.
+// config holds the plugin-owned fields from plugins.configs.cursor. The host
+// hands them over as YAML, so the tags are yaml tags.
 type config struct {
 	// AccessToken is the Cursor session JWT. On a workstation it is the value of
 	// cursorAuth/accessToken in Cursor's state.vscdb; on a server it is copied
 	// there once. See docs/protocol.md.
-	AccessToken string `json:"access_token"`
+	AccessToken string `yaml:"access_token"`
 	// MachineID and MacMachineID are Cursor's telemetry ids, which feed the
 	// request checksum.
-	MachineID    string `json:"machine_id"`
-	MacMachineID string `json:"mac_machine_id"`
-	Timeout      int    `json:"timeout_seconds"`
+	MachineID    string `yaml:"machine_id"`
+	MacMachineID string `yaml:"mac_machine_id"`
+	Timeout      int    `yaml:"timeout_seconds"`
 }
 
 // timeout is the configured per-turn bound, or the default when unset.
@@ -158,30 +163,36 @@ func clientFor() *cursorClient {
 	return client
 }
 
-func applyConfig(body []byte) {
+// applyConfig adopts the settings the host sends with plugin.reconfigure.
+//
+// The host does not send a JSON object. It sends the plugin's own YAML block
+// from config.yaml, base64-encoded, under config_yaml; a []byte field decodes
+// that base64 for us. Reading it any other way leaves the plugin with no
+// credential and no models, which is exactly what it did until this was
+// measured against a running host.
+func applyConfig(body []byte) error {
 	var req struct {
-		Config config `json:"config"`
+		ConfigYAML []byte `json:"config_yaml"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		return
+		return fmt.Errorf("decode reconfigure request: %w", err)
 	}
+	if len(req.ConfigYAML) == 0 {
+		return errors.New("reconfigure carried no config_yaml")
+	}
+
+	var cfg config
+	if err := yaml.Unmarshal(req.ConfigYAML, &cfg); err != nil {
+		return fmt.Errorf("parse plugin config: %w", err)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if req.Config.AccessToken != "" {
-		current.AccessToken = req.Config.AccessToken
-	}
-	if req.Config.MachineID != "" {
-		current.MachineID = req.Config.MachineID
-	}
-	if req.Config.MacMachineID != "" {
-		current.MacMachineID = req.Config.MacMachineID
-	}
-	if req.Config.Timeout > 0 {
-		current.Timeout = req.Config.Timeout
-	}
+	current = cfg
 	// Drop the client, and with it the model cache derived from the old
 	// credential.
 	client = nil
+	return nil
 }
 
 // ---------- C ABI ----------
@@ -248,7 +259,9 @@ func handleMethod(method string, body []byte) []byte {
 	case "plugin.register":
 		return okEnvelope(registration())
 	case "plugin.reconfigure":
-		applyConfig(body)
+		if err := applyConfig(body); err != nil {
+			return errorEnvelope("invalid_config", err.Error())
+		}
 		return okEnvelope(registration())
 	case "plugin.shutdown":
 		return okEnvelope(map[string]any{})
