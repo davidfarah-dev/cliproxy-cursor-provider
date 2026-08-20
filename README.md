@@ -131,11 +131,12 @@ out.
 When the backend streams reasoning, it is forwarded as `reasoning_content` on the message and as a
 `reasoning_content` delta in the stream, ahead of the answer it explains.
 
-Measured caveat, because the schema promises more than the wire delivers: `agent.v1` defines
-thinking updates and a `thinking_details` field on the model descriptor, but that message is empty,
-Cursor's own client never sets it, and requests against `-thinking-` model ids returned no thinking
-frames and `reasoningTokens: 0`. The path is implemented and tested; the backend is not currently
-sending anything down it.
+Reasoning is emitted per request, not per model, and nothing has to be enabled to get it. There is
+no switch: the `thinking_details` field on the model descriptor is an empty message that Cursor's
+own client never sets. The model decides, and it decides on difficulty, so a `-thinking-` model id
+answering an easy question returns no reasoning at all and `reasoning_tokens: 0`. Measured on the
+same build, `gpt-5.6-sol-high` produced 87 thinking deltas and 98 reasoning tokens on a hard
+arithmetic problem, and zero on a riddle. If you are testing this path, ask something hard.
 
 ## Limitations
 
@@ -145,7 +146,9 @@ sending anything down it.
   incremental. This is a host interface limit, not a protocol one.
 - **No tool calling.** OpenAI-style `tools` / `tool_choice` are not forwarded. The backend runs its
   own agent loop and asks the *client* to execute tools; this plugin never answers those requests,
-  so nothing is executed on the machine serving the gateway.
+  so nothing is executed on the machine serving the gateway. A model that asks for a tool anyway
+  can never finish its turn, so the request fails loudly naming the tool it wanted, rather than
+  returning the half sentence it managed before it stopped.
 - **Conversations are flattened.** A `messages` array is collapsed into a single prompt rather than
   replayed as a multi-turn exchange.
 - **Configured tokens do not refresh.** A token supplied through `access_token` expires after

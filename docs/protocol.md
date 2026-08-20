@@ -215,15 +215,38 @@ its own at login and then hold them stable.
 
 ## Thinking
 
-`agent.v1.ThinkingDeltaUpdate` (`text`, `thinking_style`) and `agent.v1.ThinkingCompletedUpdate`
-exist in the schema, and `ModelDetails` has a `thinking_details` field (field 2), whose message
-`agent.v1.ThinkingDetails` is **empty**, so it can only be a presence marker.
+Reasoning arrives as `thinkingDelta` (`text`, `thinking_style`) updates, closed by
+`thinkingCompleted`, and `turnEnded` reports a matching `reasoningTokens`.
 
-Measured behavior, which does not match what the schema suggests: Cursor's own client never sets
-`thinking_details` anywhere in its bundle, and requests against `-thinking-` model ids, with and
-without the field set, returned no `thinkingDelta` frames and `reasoningTokens: "0"` in
-`turnEnded`. Treat reasoning text as something this backend may send and currently does not.
-Parse it if it arrives; do not advertise it as a feature on the strength of the schema alone.
+**Reasoning is emitted per request, not per model.** Nothing has to be enabled: `ModelDetails` has
+a `thinking_details` field whose message `agent.v1.ThinkingDetails` is empty, and Cursor's own
+client never sets it anywhere in its bundle. The model decides, and it decides on difficulty. A
+`-thinking-` model id answering an easy question returns no `thinkingDelta` at all and
+`reasoningTokens: "0"`.
+
+That is a trap for anyone testing this path. Measured on the same build:
+
+| model | prompt | thinkingDelta | reasoningTokens |
+| --- | --- | --- | --- |
+| `claude-opus-5-thinking-low` | "17 sheep, all but 9 run away" | 0 | 0 |
+| `claude-opus-5-thinking-xhigh` | smallest n where n! has 100 trailing zeros | 3 | (turn stalled) |
+| `gpt-5.6-sol-high` | same | 87 | 98 |
+
+A test that concludes "this backend does not send reasoning" has probably just asked something
+easy.
+
+## Turns that never end
+
+The Run stream is bidirectional because the server can ask the *client* to execute a tool. It
+announces this with `toolCallStarted` and then waits.
+
+A client that does not answer never receives `turnEnded`. The stream goes quiet or closes, and
+whatever text arrived is a partial answer that stops mid-sentence, with no usage counts. Observed
+live: `claude-opus-5-thinking-xhigh` emitted `toolCallStarted`, produced "I will verify with a
+quick computation after working out the reasoning.", and never closed the turn.
+
+Treat a stream that ends without `turnEnded` as a failed turn, not a short one. There is no way to
+tell the difference from the text alone.
 
 ## Recovering the schema
 

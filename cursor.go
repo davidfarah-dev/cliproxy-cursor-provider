@@ -50,6 +50,13 @@ type cursorClient struct {
 	macMachineID string
 	http         *http.Client
 
+	// agentBase and accountBase are the two hosts this client talks to. They
+	// are fields rather than constants so a test can point them at a local
+	// server and exercise the framing, the stall guard and the error paths
+	// without reaching Cursor.
+	agentBase   string
+	accountBase string
+
 	mu     sync.RWMutex
 	cached []cursorModel
 }
@@ -86,6 +93,8 @@ func newCursorClient(token, machineID, macMachineID string, timeout time.Duratio
 		token:        token,
 		machineID:    machineID,
 		macMachineID: macMachineID,
+		agentBase:    agentEndpoint,
+		accountBase:  apiEndpoint,
 		// http.Transport negotiates HTTP/2 for https by default, which this
 		// backend requires: forcing HTTP/1.1 yields a bare 464 with no body.
 		http: &http.Client{Timeout: timeout},
@@ -105,7 +114,7 @@ func (c *cursorClient) models(ctx context.Context) ([]cursorModel, error) {
 	var out struct {
 		Models []cursorModel `json:"models"`
 	}
-	if err := c.unary(ctx, agentEndpoint, "agent.v1.AgentService/GetUsableModels", struct{}{}, &out); err != nil {
+	if err := c.unary(ctx, c.agentBase, "agent.v1.AgentService/GetUsableModels", struct{}{}, &out); err != nil {
 		return nil, err
 	}
 
@@ -162,7 +171,7 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult
 		return res, err
 	}
 
-	body, err := c.post(ctx, agentEndpoint, "agent.v1.AgentService/Run", "application/connect+json", frame(payload))
+	body, err := c.post(ctx, c.agentBase, "agent.v1.AgentService/Run", "application/connect+json", frame(payload))
 	if err != nil {
 		return res, err
 	}
@@ -170,6 +179,8 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult
 
 	var text, thinking bytes.Buffer
 	var streamErr error
+	var completed bool
+	var toolRequested string
 
 	err = readFrames(body, func(flags byte, payload []byte) bool {
 		var f serverFrame
@@ -192,7 +203,17 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult
 			text.WriteString(update.TextDelta.Text)
 		case update.ThinkingDelta != nil:
 			thinking.WriteString(update.ThinkingDelta.Text)
+		case update.ToolCallStarted != nil:
+			// Record it and keep reading: the model sometimes narrates around a
+			// tool it never gets, and whatever text it produces is still real.
+			if toolRequested == "" {
+				toolRequested = update.ToolCallStarted.ToolName
+				if toolRequested == "" {
+					toolRequested = "unnamed"
+				}
+			}
 		case update.TurnEnded != nil:
+			completed = true
 			res.Usage = update.TurnEnded.usage()
 			// turnEnded is the terminal signal. Heartbeats continue afterwards
 			// and no end-of-stream frame need ever arrive, so reading past this
@@ -209,6 +230,18 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult
 	}
 
 	res.Text, res.Thinking = text.String(), thinking.String()
+
+	// A turn that never reached turnEnded produced a partial answer. Returning
+	// it as a success would hand the caller a sentence that stops mid-thought
+	// and a token count of zero, and nothing downstream could tell that from a
+	// short reply. Say what happened instead.
+	if !completed {
+		if toolRequested != "" {
+			return res, fmt.Errorf("model %s asked this client to run the tool %q and this gateway does not run tools, so the turn could not finish; %d characters were produced before it stalled",
+				model, toolRequested, text.Len())
+		}
+		return res, fmt.Errorf("stream ended after %d characters without closing the turn", text.Len())
+	}
 	return res, nil
 }
 
@@ -329,6 +362,11 @@ type serverFrame struct {
 		TextDelta     *struct{ Text string } `json:"textDelta"`
 		ThinkingDelta *struct{ Text string } `json:"thinkingDelta"`
 		TurnEnded     *turnEnded             `json:"turnEnded"`
+		// ToolCallStarted means the server is waiting on this client to run a
+		// tool. This gateway never answers one, so the turn cannot complete.
+		ToolCallStarted *struct {
+			ToolName string `json:"toolName"`
+		} `json:"toolCallStarted"`
 	} `json:"interactionUpdate"`
 	Error json.RawMessage `json:"error"`
 }
@@ -444,14 +482,14 @@ type spendLimit struct {
 // identity reads which account a credential belongs to.
 func (c *cursorClient) identity(ctx context.Context) (accountIdentity, error) {
 	var out accountIdentity
-	err := c.unary(ctx, apiEndpoint, "aiserver.v1.DashboardService/GetMe", struct{}{}, &out)
+	err := c.unary(ctx, c.accountBase, "aiserver.v1.DashboardService/GetMe", struct{}{}, &out)
 	return out, err
 }
 
 // spendLimit reads the usage-based spending policy.
 func (c *cursorClient) spendLimit(ctx context.Context) (spendLimit, error) {
 	var out spendLimit
-	err := c.unary(ctx, apiEndpoint, "aiserver.v1.DashboardService/GetHardLimit", struct{}{}, &out)
+	err := c.unary(ctx, c.accountBase, "aiserver.v1.DashboardService/GetHardLimit", struct{}{}, &out)
 	return out, err
 }
 
@@ -477,7 +515,7 @@ func (c *cursorClient) usage(ctx context.Context) (accountUsage, error) {
 	}
 
 	var out accountUsage
-	if err := c.unary(ctx, apiEndpoint, "aiserver.v1.DashboardService/GetAggregatedUsageEvents", struct{}{}, &wire); err != nil {
+	if err := c.unary(ctx, c.accountBase, "aiserver.v1.DashboardService/GetAggregatedUsageEvents", struct{}{}, &wire); err != nil {
 		return out, err
 	}
 
@@ -512,7 +550,7 @@ func (c *cursorClient) profile(ctx context.Context) (accountProfile, error) {
 // accountGet performs a plain REST read against the account plane, for the
 // handful of reads Cursor still serves that way.
 func (c *cursorClient) accountGet(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiEndpoint+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.accountBase+path, nil)
 	if err != nil {
 		return err
 	}

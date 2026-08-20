@@ -150,12 +150,16 @@ func TestLiveLoginStartAndPoll(t *testing.T) {
 func TestLiveThinkingReachesTheClient(t *testing.T) {
 	configure(t)
 
-	const model = "claude-opus-5-thinking-low"
+	// The model decides whether to reason, and it decides on difficulty, so the
+	// prompt has to be hard enough to earn any. An easy question returns no
+	// reasoning on a thinking model and would make this test pass or fail on
+	// the question rather than on the plumbing.
+	const model = "gpt-5.6-sol-high"
 	payload, _ := json.Marshal(map[string]any{
 		"model": model,
 		"messages": []map[string]string{{
 			"role":    "user",
-			"content": "A farmer has 17 sheep. All but 9 run away. How many are left? Answer with just the number.",
+			"content": "Find the smallest positive integer n such that n! has exactly 100 trailing zeros in base 10. Show your reasoning.",
 		}},
 	})
 	body, _ := json.Marshal(map[string]any{"Model": model, "Payload": payload})
