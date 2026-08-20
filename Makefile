@@ -1,4 +1,4 @@
-PLUGIN := cursor-agent
+PLUGIN := cursor
 BIN    := bin
 
 UNAME_S := $(shell uname -s)

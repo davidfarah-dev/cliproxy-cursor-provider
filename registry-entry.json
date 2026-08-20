@@ -1,7 +1,7 @@
 {
-  "id": "cursor-agent",
-  "name": "Cursor Agent Provider",
-  "description": "Exposes the models on a Cursor subscription through the Cursor Agent CLI.",
+  "id": "cursor",
+  "name": "Cursor Provider",
+  "description": "Exposes the models on a Cursor subscription to any OpenAI-compatible client, by speaking Cursor's agent backend directly.",
   "author": "Cotal-AI",
   "repository": "https://github.com/Cotal-AI/cliproxy-cursor-provider",
   "homepage": "https://github.com/Cotal-AI/cliproxy-cursor-provider",

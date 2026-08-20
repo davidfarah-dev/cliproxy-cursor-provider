@@ -1,10 +1,10 @@
 package main
 
-// Native Go client for Cursor's agent backend.
+// Native client for Cursor's agent backend.
 //
-// The wire contract is documented in docs/protocol.md. In short: Connect over
-// HTTP/2 to agentn.api5.cursor.sh, package agent.v1. There is no CLI and no
-// bundled runtime anywhere in this path; nothing is spawned to serve a request.
+// The wire contract is documented in docs/protocol.md. In short: the Connect
+// protocol over HTTP/2 to agentn.api5.cursor.sh, package agent.v1. Nothing is
+// spawned to serve a request; this is an HTTP call from the plugin's own process.
 
 import (
 	"bytes"
@@ -22,26 +22,33 @@ import (
 )
 
 const (
+	// agentEndpoint serves inference and the model catalog. This is not
+	// api2.cursor.sh: the aiserver.v1 chat RPCs there are retired and refuse
+	// every request regardless of how faithfully a client is imitated.
 	agentEndpoint = "https://agentn.api5.cursor.sh"
-	apiEndpoint   = "https://api2.cursor.sh"
+
+	// clientVersion is the Cursor build this client presents itself as. The
+	// backend gates on it, so it has to track a version Cursor still accepts.
 	clientVersion = "3.16.29"
+
+	// connectEndFlag marks the final frame of a Connect stream.
+	connectEndFlag = 0x02
 )
 
 // cursorClient talks to the agent backend on behalf of one Cursor account.
+// It is safe for concurrent use.
 type cursorClient struct {
 	token        string
 	machineID    string
 	macMachineID string
-	version      string
 	http         *http.Client
 
 	mu     sync.RWMutex
-	models []cursorModel
+	cached []cursorModel
 }
 
-// cursorModel mirrors agent.v1.ModelDetails. The fields are echoed back
-// verbatim in a run request, so keep the descriptor the server handed us
-// rather than synthesizing one.
+// cursorModel mirrors agent.v1.ModelDetails. A run request echoes the whole
+// descriptor back, so keep the one the server sent rather than synthesizing it.
 type cursorModel struct {
 	ModelID          string   `json:"modelId"`
 	DisplayModelID   string   `json:"displayModelId"`
@@ -51,10 +58,16 @@ type cursorModel struct {
 	MaxMode          bool     `json:"maxMode"`
 }
 
+// tokenUsage is the backend's own accounting for one turn.
 type tokenUsage struct {
-	Input, Output, CacheRead, CacheWrite, Reasoning int
+	Input      int
+	Output     int
+	CacheRead  int
+	CacheWrite int
+	Reasoning  int
 }
 
+// runResult is the outcome of one completed turn.
 type runResult struct {
 	Text     string
 	Thinking string
@@ -66,172 +79,74 @@ func newCursorClient(token, machineID, macMachineID string, timeout time.Duratio
 		token:        token,
 		machineID:    machineID,
 		macMachineID: macMachineID,
-		version:      clientVersion,
 		// http.Transport negotiates HTTP/2 for https by default, which this
-		// backend requires: forcing HTTP/1.1 gets a bare 464 with no body.
+		// backend requires: forcing HTTP/1.1 yields a bare 464 with no body.
 		http: &http.Client{Timeout: timeout},
 	}
 }
 
-// checksum reproduces Cursor's x-cursor-checksum.
-//
-// The counter is Math.floor(Date.now()/1e6), not epoch milliseconds, and JS
-// bitwise shifts operate mod 32 on an int32 -- so C>>40 is really C>>8 and
-// C>>32 is C>>0. A big-integer port yields zero bytes where the real client has
-// data. The encoding is unpadded base64url, not standard base64.
-func checksum(machineID, macMachineID string) string {
-	c := time.Now().UnixMilli() / 1_000_000
-	sh := func(n uint) byte { return byte((c >> (n % 32)) & 255) }
-	b := []byte{sh(40), sh(32), sh(24), sh(16), sh(8), byte(c & 255)}
-	w := byte(165)
-	for i := range b {
-		b[i] = (b[i] ^ w) + byte(i%256)
-		w = b[i]
+// models returns the models this account may run, fetching them once and
+// caching the result for the life of the client.
+func (c *cursorClient) models(ctx context.Context) ([]cursorModel, error) {
+	c.mu.RLock()
+	cached := c.cached
+	c.mu.RUnlock()
+	if len(cached) > 0 {
+		return cached, nil
 	}
-	enc := base64.RawURLEncoding.EncodeToString(b)
-	if macMachineID != "" {
-		return enc + machineID + "/" + macMachineID
-	}
-	return enc + machineID
-}
 
-func (c *cursorClient) setHeaders(r *http.Request, contentType string) {
-	h := r.Header
-	h.Set("authorization", "bearer "+c.token)
-	h.Set("content-type", contentType)
-	h.Set("connect-protocol-version", "1")
-	h.Set("x-cursor-checksum", checksum(c.machineID, c.macMachineID))
-	h.Set("x-cursor-client-version", c.version)
-	h.Set("x-cursor-client-type", "ide")
-	h.Set("x-cursor-client-device-type", "desktop")
-	h.Set("x-ghost-mode", "false")
-	h.Set("x-session-id", newUUID())
-	// x-cursor-client-commit is deliberately absent: the real client only sets
-	// it for Anysphere internal users.
-}
-
-// frame wraps a payload in a Connect envelope: [flags:1][len:4 BE][payload].
-func frame(payload []byte) []byte {
-	buf := make([]byte, 5+len(payload))
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
-	copy(buf[5:], payload)
-	return buf
-}
-
-// readFrames walks the Connect envelopes in a response stream. fn returns false
-// to stop reading.
-func readFrames(r io.Reader, fn func(flags byte, payload []byte) bool) error {
-	var hdr [5]byte
-	for {
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil
-			}
-			return err
-		}
-		payload := make([]byte, binary.BigEndian.Uint32(hdr[1:5]))
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return err
-		}
-		if !fn(hdr[0], payload) {
-			return nil
-		}
-	}
-}
-
-// unary posts a plain JSON request to a Connect unary method.
-func (c *cursorClient) unary(ctx context.Context, base, method string, in, out any) error {
-	body, err := json.Marshal(in)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", base+"/"+method, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	c.setHeaders(req, "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: HTTP %d: %s", method, resp.StatusCode, truncate(string(raw), 300))
-	}
-	if out == nil {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
-}
-
-// usableModels asks the backend which models this account may run.
-func (c *cursorClient) usableModels(ctx context.Context) ([]cursorModel, error) {
 	var out struct {
 		Models []cursorModel `json:"models"`
 	}
-	if err := c.unary(ctx, agentEndpoint, "agent.v1.AgentService/GetUsableModels",
-		map[string]any{}, &out); err != nil {
+	if err := c.unary(ctx, "agent.v1.AgentService/GetUsableModels", struct{}{}, &out); err != nil {
 		return nil, err
 	}
+
 	c.mu.Lock()
-	c.models = out.Models
+	c.cached = out.Models
 	c.mu.Unlock()
 	return out.Models, nil
 }
 
-// modelByID returns the server's own descriptor for a model id or alias.
-func (c *cursorClient) modelByID(id string) (cursorModel, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, m := range c.models {
+// modelFor resolves a model id, display id, or alias to the server's descriptor.
+func (c *cursorClient) modelFor(ctx context.Context, id string) (cursorModel, error) {
+	models, err := c.models(ctx)
+	if err != nil {
+		return cursorModel{}, fmt.Errorf("list models: %w", err)
+	}
+	for _, m := range models {
 		if m.ModelID == id || m.DisplayModelID == id {
-			return m, true
+			return m, nil
 		}
-		for _, a := range m.Aliases {
-			if a == id {
-				return m, true
+		for _, alias := range m.Aliases {
+			if alias == id {
+				return m, nil
 			}
 		}
 	}
-	return cursorModel{}, false
+	return cursorModel{}, fmt.Errorf("unknown model %q", id)
 }
 
-type serverFrame struct {
-	InteractionUpdate *struct {
-		TextDelta     *struct{ Text string } `json:"textDelta"`
-		ThinkingDelta *struct{ Text string } `json:"thinkingDelta"`
-		TurnEnded     *struct {
-			InputTokens      string `json:"inputTokens"`
-			OutputTokens     string `json:"outputTokens"`
-			CacheReadTokens  string `json:"cacheReadTokens"`
-			CacheWriteTokens string `json:"cacheWriteTokens"`
-			ReasoningTokens  string `json:"reasoningTokens"`
-		} `json:"turnEnded"`
-	} `json:"interactionUpdate"`
-	Error json.RawMessage `json:"error"`
-}
-
-// run executes one turn and streams assistant text to onDelta (which may be nil).
+// run executes one turn and returns the assistant's answer with its token usage.
 //
-// The server may ask the client to execute tools over this bidi stream; those
-// messages are ignored, so nothing is ever run on the host serving the request.
-func (c *cursorClient) run(ctx context.Context, model, prompt string, onDelta func(string)) (runResult, error) {
+// The stream is bidirectional because the server may ask the client to execute
+// tools. Those requests are ignored, so nothing is ever run on the host serving
+// the gateway.
+func (c *cursorClient) run(ctx context.Context, model, prompt string) (runResult, error) {
 	var res runResult
 
-	details, ok := c.modelByID(model)
-	if !ok {
-		return res, fmt.Errorf("unknown model %q; call GetUsableModels first", model)
+	details, err := c.modelFor(ctx, model)
+	if err != nil {
+		return res, err
 	}
 
 	payload, err := json.Marshal(map[string]any{"runRequest": map[string]any{
-		"conversationState": map[string]any{}, // required, even when empty
+		// conversationState is required even when empty; omitting it fails with
+		// "Conversation state is required".
+		"conversationState": struct{}{},
 		"action": map[string]any{"userMessageAction": map[string]any{
 			"userMessage":    map[string]any{"text": prompt, "messageId": newUUID()},
-			"requestContext": map[string]any{},
+			"requestContext": struct{}{},
 		}},
 		"modelDetails":   details,
 		"conversationId": newUUID(),
@@ -240,92 +155,217 @@ func (c *cursorClient) run(ctx context.Context, model, prompt string, onDelta fu
 		return res, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST",
-		agentEndpoint+"/agent.v1.AgentService/Run", bytes.NewReader(frame(payload)))
+	body, err := c.post(ctx, "agent.v1.AgentService/Run", "application/connect+json", frame(payload))
 	if err != nil {
 		return res, err
 	}
-	c.setHeaders(req, "application/connect+json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return res, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		return res, fmt.Errorf("run: HTTP %d: %s", resp.StatusCode, truncate(string(raw), 300))
-	}
+	defer body.Close()
 
 	var text, thinking bytes.Buffer
 	var streamErr error
-	err = readFrames(resp.Body, func(flags byte, payload []byte) bool {
+
+	err = readFrames(body, func(flags byte, payload []byte) bool {
 		var f serverFrame
 		if json.Unmarshal(payload, &f) != nil {
-			return true
+			return true // forward compatibility: skip frames we cannot parse
 		}
 		if len(f.Error) > 0 && string(f.Error) != "null" {
 			streamErr = fmt.Errorf("run: %s", truncate(string(f.Error), 300))
 			return false
 		}
-		if flags&0x02 != 0 {
+		if flags&connectEndFlag != 0 {
 			return false
 		}
-		u := f.InteractionUpdate
-		if u == nil {
+		update := f.InteractionUpdate
+		if update == nil {
 			return true
 		}
 		switch {
-		case u.TextDelta != nil:
-			text.WriteString(u.TextDelta.Text)
-			if onDelta != nil {
-				onDelta(u.TextDelta.Text)
-			}
-		case u.ThinkingDelta != nil:
-			thinking.WriteString(u.ThinkingDelta.Text)
-		case u.TurnEnded != nil:
-			res.Usage = tokenUsage{
-				Input:      atoi(u.TurnEnded.InputTokens),
-				Output:     atoi(u.TurnEnded.OutputTokens),
-				CacheRead:  atoi(u.TurnEnded.CacheReadTokens),
-				CacheWrite: atoi(u.TurnEnded.CacheWriteTokens),
-				Reasoning:  atoi(u.TurnEnded.ReasoningTokens),
-			}
-			// turnEnded is the terminal signal. Heartbeats continue on the bidi
-			// stream afterwards and no end-of-stream frame need ever arrive, so
-			// reading past this point would hang until the timeout.
+		case update.TextDelta != nil:
+			text.WriteString(update.TextDelta.Text)
+		case update.ThinkingDelta != nil:
+			thinking.WriteString(update.ThinkingDelta.Text)
+		case update.TurnEnded != nil:
+			res.Usage = update.TurnEnded.usage()
+			// turnEnded is the terminal signal. Heartbeats continue afterwards
+			// and no end-of-stream frame need ever arrive, so reading past this
+			// point would block until the timeout.
 			return false
 		}
 		return true
 	})
-	if streamErr != nil {
+	switch {
+	case streamErr != nil:
 		return res, streamErr
-	}
-	if err != nil {
+	case err != nil:
 		return res, err
 	}
+
 	res.Text, res.Thinking = text.String(), thinking.String()
 	return res, nil
 }
+
+// ---------- transport ----------
+
+// post issues a Connect request and returns the response body for streaming.
+// The caller closes it.
+func (c *cursorClient) post(ctx context.Context, method, contentType string, body []byte) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, agentEndpoint+"/"+method, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+
+	h := req.Header
+	h.Set("authorization", "bearer "+c.token)
+	h.Set("content-type", contentType)
+	h.Set("connect-protocol-version", "1")
+	h.Set("x-cursor-checksum", checksum(c.machineID, c.macMachineID))
+	h.Set("x-cursor-client-version", clientVersion)
+	h.Set("x-cursor-client-type", "ide")
+	h.Set("x-cursor-client-device-type", "desktop")
+	h.Set("x-ghost-mode", "false")
+	h.Set("x-session-id", newUUID())
+	// x-cursor-client-commit is deliberately absent: Cursor only sets it for
+	// its own internal users.
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s: HTTP %d: %s", method, resp.StatusCode, truncate(string(raw), 300))
+	}
+	return resp.Body, nil
+}
+
+// unary posts a plain JSON request to a Connect unary method.
+func (c *cursorClient) unary(ctx context.Context, method string, in, out any) error {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	body, err := c.post(ctx, method, "application/json", payload)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+// frame wraps a payload in a Connect envelope: [flags:1][length:4 BE][payload].
+func frame(payload []byte) []byte {
+	buf := make([]byte, 5+len(payload))
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
+	copy(buf[5:], payload)
+	return buf
+}
+
+// readFrames walks the Connect envelopes in a response stream, stopping when fn
+// returns false or the stream ends.
+func readFrames(r io.Reader, fn func(flags byte, payload []byte) bool) error {
+	var header [5]byte
+	for {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil
+			}
+			return err
+		}
+		payload := make([]byte, binary.BigEndian.Uint32(header[1:5]))
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return err
+		}
+		if !fn(header[0], payload) {
+			return nil
+		}
+	}
+}
+
+// checksum reproduces Cursor's x-cursor-checksum header.
+//
+// Two details are easy to get wrong, and every published port gets both wrong.
+// The counter is Math.floor(Date.now()/1e6), not epoch milliseconds. And
+// JavaScript bitwise shifts operate mod 32 on an int32, so C>>40 is really C>>8
+// and C>>32 is C>>0; a big-integer port produces zero bytes where the real
+// client has data. The encoding is unpadded base64url, not standard base64.
+func checksum(machineID, macMachineID string) string {
+	counter := time.Now().UnixMilli() / 1_000_000
+	shift := func(n uint) byte { return byte((counter >> (n % 32)) & 0xFF) }
+	b := []byte{shift(40), shift(32), shift(24), shift(16), shift(8), byte(counter & 0xFF)}
+
+	prev := byte(165)
+	for i := range b {
+		b[i] = (b[i] ^ prev) + byte(i%256)
+		prev = b[i]
+	}
+
+	encoded := base64.RawURLEncoding.EncodeToString(b)
+	if macMachineID == "" {
+		return encoded + machineID
+	}
+	return encoded + machineID + "/" + macMachineID
+}
+
+// ---------- response frames ----------
+
+// serverFrame is the subset of agent.v1.AgentServerMessage this plugin reads.
+// Unknown envelopes are ignored so new server messages cannot break a run.
+type serverFrame struct {
+	InteractionUpdate *struct {
+		TextDelta     *struct{ Text string } `json:"textDelta"`
+		ThinkingDelta *struct{ Text string } `json:"thinkingDelta"`
+		TurnEnded     *turnEnded             `json:"turnEnded"`
+	} `json:"interactionUpdate"`
+	Error json.RawMessage `json:"error"`
+}
+
+// turnEnded closes a turn. The counts arrive as strings on the wire.
+type turnEnded struct {
+	InputTokens      string `json:"inputTokens"`
+	OutputTokens     string `json:"outputTokens"`
+	CacheReadTokens  string `json:"cacheReadTokens"`
+	CacheWriteTokens string `json:"cacheWriteTokens"`
+	ReasoningTokens  string `json:"reasoningTokens"`
+}
+
+func (t turnEnded) usage() tokenUsage {
+	return tokenUsage{
+		Input:      atoi(t.InputTokens),
+		Output:     atoi(t.OutputTokens),
+		CacheRead:  atoi(t.CacheReadTokens),
+		CacheWrite: atoi(t.CacheWriteTokens),
+		Reasoning:  atoi(t.ReasoningTokens),
+	}
+}
+
+// ---------- helpers ----------
 
 func atoi(s string) int {
 	n, _ := strconv.Atoi(s)
 	return n
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
+func truncate(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
-	return s[:n] + "..."
+	return s[:limit] + "..."
 }
 
+// newUUID returns a random RFC 4122 version 4 UUID.
 func newUUID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("cursor: entropy source failed: " + err.Error())
 	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
+	b[6] = (b[6] & 0x0F) | 0x40
+	b[8] = (b[8] & 0x3F) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

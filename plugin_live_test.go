@@ -1,7 +1,7 @@
 package main
 
 // Live end-to-end test through the plugin's own dispatch path. Skipped unless a
-// real credential is supplied, so it never runs in CI:
+// real credential is supplied, so it never runs unattended:
 //
 //	CURSOR_ACCESS_TOKEN=... CURSOR_MACHINE_ID=... CURSOR_MAC_MACHINE_ID=... \
 //	  go test -run TestLive -v
@@ -13,6 +13,7 @@ import (
 	"testing"
 )
 
+// configure feeds the plugin a real credential the way the host would.
 func configure(t *testing.T) {
 	t.Helper()
 	token := os.Getenv("CURSOR_ACCESS_TOKEN")
@@ -28,14 +29,13 @@ func configure(t *testing.T) {
 	applyConfig(body)
 }
 
+// decode unwraps the plugin's reply envelope, failing the test on a refusal.
 func decode(t *testing.T, raw []byte) map[string]any {
 	t.Helper()
 	var env struct {
 		OK     bool            `json:"ok"`
 		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code, Message string
-		} `json:"error"`
+		Error  *envelopeError  `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		t.Fatalf("envelope: %v (%s)", err, raw)
@@ -50,8 +50,8 @@ func decode(t *testing.T, raw []byte) map[string]any {
 
 func TestLiveModelRegistration(t *testing.T) {
 	configure(t)
-	reg := modelRegistration()
-	models, _ := reg["Models"].([]modelInfo)
+
+	models, _ := modelRegistration()["Models"].([]modelInfo)
 	if len(models) == 0 {
 		t.Fatal("no models registered; expected the account's usable model list")
 	}
@@ -61,24 +61,25 @@ func TestLiveModelRegistration(t *testing.T) {
 
 func TestLiveChatCompletion(t *testing.T) {
 	configure(t)
-	if len(discoverModels()) == 0 {
-		t.Fatal("no models discovered")
-	}
 
+	const model = "composer-2.5"
 	payload, _ := json.Marshal(map[string]any{
-		"model":    "composer-2.5",
+		"model":    model,
 		"messages": []map[string]string{{"role": "user", "content": "Reply with exactly: pong"}},
 	})
-	body, _ := json.Marshal(map[string]any{
-		"Model": "composer-2.5", "Format": "chat-completions", "Payload": payload,
-	})
+	body, _ := json.Marshal(map[string]any{"Model": model, "Payload": payload})
 
 	res := decode(t, execute(body, false))
-	rawPayload, ok := res["Payload"].(string)
+	// Payload is base64 in JSON because it is []byte on the Go side.
+	encoded, ok := res["Payload"].(string)
 	if !ok {
 		t.Fatalf("no Payload in result: %+v", res)
 	}
-	// Payload is base64 in JSON because it is []byte on the Go side.
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+
 	var completion struct {
 		Choices []struct {
 			Message struct{ Content string } `json:"message"`
@@ -89,18 +90,14 @@ func TestLiveChatCompletion(t *testing.T) {
 			TotalTokens      int `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	decoded, err := base64Decode(rawPayload)
-	if err != nil {
-		t.Fatalf("decode payload: %v", err)
-	}
-	if err := json.Unmarshal(decoded, &completion); err != nil {
-		t.Fatalf("parse completion: %v (%s)", err, decoded)
+	if err := json.Unmarshal(raw, &completion); err != nil {
+		t.Fatalf("parse completion: %v (%s)", err, raw)
 	}
 	if len(completion.Choices) == 0 || completion.Choices[0].Message.Content == "" {
-		t.Fatalf("empty completion: %s", decoded)
+		t.Fatalf("empty completion: %s", raw)
 	}
-	t.Logf("content  = %q", completion.Choices[0].Message.Content)
-	t.Logf("usage    = prompt=%d completion=%d total=%d",
+	t.Logf("content = %q", completion.Choices[0].Message.Content)
+	t.Logf("usage   = prompt=%d completion=%d total=%d",
 		completion.Usage.PromptTokens, completion.Usage.CompletionTokens, completion.Usage.TotalTokens)
 
 	// The whole point of the native client: real token counts, not zeros.
@@ -111,5 +108,3 @@ func TestLiveChatCompletion(t *testing.T) {
 		t.Error("total_tokens is not the sum of prompt and completion")
 	}
 }
-
-func base64Decode(s string) ([]byte, error) { return base64.StdEncoding.DecodeString(s) }

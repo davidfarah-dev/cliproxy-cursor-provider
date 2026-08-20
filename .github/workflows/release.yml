@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  PLUGIN_ID: cursor-agent
+  PLUGIN_ID: cursor
 
 jobs:
   build:

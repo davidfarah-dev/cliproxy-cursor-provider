@@ -37,6 +37,10 @@ python3 -c "import json,os;d=json.load(open(os.path.expanduser('~/Library/Applic
 It is a WorkOS session token valid roughly 60 days. Treat it as a password: it grants full use of
 the account's model quota.
 
+Cursor publishes no OAuth flow a third party can drive, so this plugin does not declare the host's
+`auth_provider` capability and the management panel shows no login button for it. The token is
+configured, not brokered.
+
 ## Install
 
 Download the artifact for your platform from
@@ -44,9 +48,9 @@ Download the artifact for your platform from
 plugin directory. The plugin ID is the filename without its extension, so keep the name.
 
 ```
-plugins/cursor-agent.so       # Linux
-plugins/cursor-agent.dylib    # macOS
-plugins/cursor-agent.dll      # Windows
+plugins/cursor.so       # Linux
+plugins/cursor.dylib    # macOS
+plugins/cursor.dll      # Windows
 ```
 
 Then enable it in `config.yaml`:
@@ -56,7 +60,7 @@ plugins:
   enabled: true
   dir: "plugins"
   configs:
-    cursor-agent:
+    cursor:
       enabled: true
       priority: 1
       access_token: "eyJ..."     # required
@@ -69,7 +73,7 @@ Restart the proxy and confirm registration:
 
 ```bash
 curl -s http://127.0.0.1:8317/v0/management/plugins \
-  -H "Authorization: Bearer $MANAGEMENT_KEY" | jq '.plugins[] | select(.id=="cursor-agent")'
+  -H "Authorization: Bearer $MANAGEMENT_KEY" | jq '.plugins[] | select(.id=="cursor")'
 ```
 
 ## Configuration
@@ -97,10 +101,10 @@ the OpenAI shape, which has nowhere to put them.
 
 ## Limitations
 
-- **Streaming is replayed, not live.** The backend streams token by token, and the client exposes
-  those deltas, but CLIProxyAPI's plugin executor interface returns its chunks in one batch, so a
-  `stream: true` request runs to completion and is then re-emitted as SSE. The response is correct;
-  the timing is not incremental. This is a host interface limit, not a protocol one.
+- **Streaming is replayed, not live.** The backend streams token by token, but CLIProxyAPI's
+  plugin executor interface returns its chunks in one batch, so a `stream: true` request runs to
+  completion and is then re-emitted as SSE. The response is correct; the timing is not
+  incremental. This is a host interface limit, not a protocol one.
 - **No tool calling.** OpenAI-style `tools` / `tool_choice` are not forwarded. The backend runs its
   own agent loop and asks the *client* to execute tools; this plugin never answers those requests,
   so nothing is executed on the machine serving the gateway.
@@ -114,7 +118,7 @@ the OpenAI shape, which has nowhere to put them.
 Requires Go with CGO enabled. The host and plugin must target the same OS and architecture.
 
 ```bash
-make build            # builds bin/cursor-agent.<ext> for the host platform
+make build            # builds bin/cursor.<ext> for the host platform
 ```
 
 There is a live end-to-end test that runs a real turn and asserts real token counts. It is skipped
@@ -128,7 +132,7 @@ Cross-building for Linux from another platform is easiest in Docker:
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=1 golang:1.26 \
-  go build -buildmode=c-shared -o cursor-agent.so .
+  go build -buildmode=c-shared -o cursor.so .
 ```
 
 ## Compatibility

@@ -4,3 +4,4 @@ bin/
 *.dll
 *.h
 /cliproxy-cursor-provider
+/cursor
