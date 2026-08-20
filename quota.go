@@ -61,10 +61,40 @@ func renderAccount(id string, stored storedAuth) string {
 	fmt.Fprintf(&b, `<section class="card"><h2>%s</h2>`, html.EscapeString(label))
 
 	b.WriteString(`<dl class="facts">`)
-	if profile, err := client.profile(ctx); err != nil {
-		fmt.Fprintf(&b, `<dt>Plan</dt><dd class="err">unreadable: %s</dd>`, html.EscapeString(err.Error()))
+
+	// The plan name comes from GetPlanInfo, which names the tier the way
+	// Cursor's own dashboard does. The Stripe profile is read for what that one
+	// does not carry, and stands in for the name if the plan read came back
+	// without one.
+	profile, profileErr := client.profile(ctx)
+	allowance, allowanceErr := client.allowance(ctx)
+
+	planName := allowance.PlanName
+	if planName == "" && profileErr == nil {
+		planName = profile.plan()
+	}
+	if planName != "" {
+		fact(&b, "Plan", planName+parenthesised(allowance.Price))
+	}
+
+	if allowanceErr != nil {
+		fmt.Fprintf(&b, `<dt>Included usage</dt><dd class="err">unreadable: %s</dd>`,
+			html.EscapeString(allowanceErr.Error()))
 	} else {
-		fact(&b, "Plan", profile.plan())
+		if allowance.LimitCents > 0 {
+			fact(&b, "Included usage", fmt.Sprintf("%s of %s used (%.1f%%), %s left",
+				dollars(allowance.UsedCents), dollars(allowance.LimitCents),
+				allowance.UsedPercent(), dollars(allowance.Remaining())))
+		}
+		if !allowance.CycleEnd.IsZero() {
+			fact(&b, "Allowance resets", allowance.CycleEnd.Format("2 Jan 2006 15:04 MST"))
+		}
+	}
+
+	if profileErr != nil {
+		fmt.Fprintf(&b, `<dt>Subscription</dt><dd class="err">unreadable: %s</dd>`,
+			html.EscapeString(profileErr.Error()))
+	} else {
 		fact(&b, "Subscription", profile.SubscriptionStatus)
 		fact(&b, "Billing", map[bool]string{true: "yearly", false: "monthly"}[profile.IsYearlyPlan])
 		if profile.IsTeamMember {
@@ -113,6 +143,15 @@ func renderAccount(id string, stored storedAuth) string {
 		thousands(usage.CacheReadTokens), thousands(usage.CacheWriteTokens), dollars(usage.Cents))
 	b.WriteString(`</tbody></table></section>`)
 	return b.String()
+}
+
+// parenthesised renders an optional suffix in brackets, and nothing at all
+// when there is no value to put in them.
+func parenthesised(value string) string {
+	if value == "" {
+		return ""
+	}
+	return " (" + value + ")"
 }
 
 // dollars renders a cent count as money. The backend reports fractional cents,

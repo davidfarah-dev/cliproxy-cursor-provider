@@ -342,6 +342,17 @@ func authParse(body []byte) []byte {
 	if err != nil || stored.Type != pluginID {
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
+	// A headless install drops in a marker file that names the provider and
+	// carries no tokens; the credential then lives in config. Resolve it here
+	// so the record the host holds is a real credential either way, and the
+	// host's own tooling (the management API's token substitution, for one)
+	// sees the same token the executor would use.
+	if stored.AccessToken == "" {
+		if configured, resolveErr := resolveCredential(req.RawJSON); resolveErr == nil {
+			configured.AuthID = stored.AuthID
+			stored = configured
+		}
+	}
 	return okEnvelope(pluginapi.AuthParseResponse{Handled: true, Auth: authData(stored)})
 }
 
@@ -360,7 +371,14 @@ func authData(stored storedAuth) pluginapi.AuthData {
 		FileName:    pluginID + "-" + id + ".json",
 		Label:       "Cursor",
 		StorageJSON: raw,
-		Metadata:    map[string]any{"type": pluginID},
+		// access_token is what the host substitutes for $TOKEN$ when something
+		// outside this plugin needs to call Cursor with this account, which is
+		// how the management panel reads the account's quota. Omitting it does
+		// not hide the token, it only makes that path fail.
+		Metadata: map[string]any{
+			"type":         pluginID,
+			"access_token": stored.AccessToken,
+		},
 	}
 }
 

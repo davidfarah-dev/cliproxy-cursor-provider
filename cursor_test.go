@@ -228,3 +228,92 @@ func TestUpstreamErrorDoesNotLeakTheToken(t *testing.T) {
 		t.Errorf("the access token leaked into an error: %v", err)
 	}
 }
+
+// TestAllowanceReadsThePlanAndThePeriod pins the two reads that make the
+// subscription's included usage visible, against payloads captured verbatim
+// from a live Ultra account.
+func TestAllowanceReadsThePlanAndThePeriod(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/aiserver.v1.DashboardService/GetPlanInfo":
+			_, _ = w.Write([]byte(`{"planInfo":{"planName":"Ultra","includedAmountCents":40000,` +
+				`"price":"$200/mo","billingCycleEnd":"1789830899000","planOwner":"PLAN_OWNER_STRIPE"}}`))
+		case "/aiserver.v1.DashboardService/GetCurrentPeriodUsage":
+			_, _ = w.Write([]byte(`{"billingCycleStart":"1787152499000","billingCycleEnd":"1789830899000",` +
+				`"planUsage":{"totalSpend":132,"includedSpend":132,"remaining":39868,"limit":40000}}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client := newCursorClient("token", "m", "mm", 10*time.Second)
+	client.accountBase = server.URL
+
+	allowance, err := client.allowance(context.Background())
+	if err != nil {
+		t.Fatalf("allowance: %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected both reads, saw %v", seen)
+	}
+	if allowance.PlanName != "Ultra" || allowance.Price != "$200/mo" {
+		t.Errorf("plan = %q %q", allowance.PlanName, allowance.Price)
+	}
+	if allowance.LimitCents != 40000 || allowance.UsedCents != 132 {
+		t.Errorf("limit/used = %v %v", allowance.LimitCents, allowance.UsedCents)
+	}
+	if allowance.Remaining() != 39868 {
+		t.Errorf("remaining = %v", allowance.Remaining())
+	}
+	if got := allowance.CycleEnd.UnixMilli(); got != 1789830899000 {
+		t.Errorf("cycle end = %d", got)
+	}
+}
+
+// TestAllowanceWithoutAPeriodLimitFallsBackToThePlan proves the period's limit
+// is preferred but its absence is not fatal: what was bought still bounds the
+// meter.
+func TestAllowanceWithoutAPeriodLimitFallsBackToThePlan(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/aiserver.v1.DashboardService/GetPlanInfo" {
+			_, _ = w.Write([]byte(`{"planInfo":{"planName":"Pro","includedAmountCents":2000}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"planUsage":{"totalSpend":500}}`))
+	}))
+	defer server.Close()
+
+	client := newCursorClient("token", "m", "mm", 10*time.Second)
+	client.accountBase = server.URL
+
+	allowance, err := client.allowance(context.Background())
+	if err != nil {
+		t.Fatalf("allowance: %v", err)
+	}
+	if allowance.LimitCents != 2000 {
+		t.Errorf("limit = %v, want the plan's 2000", allowance.LimitCents)
+	}
+	if got := allowance.UsedPercent(); got != 25 {
+		t.Errorf("used percent = %v, want 25", got)
+	}
+	// No timestamp anywhere, so the page must not claim a reset date.
+	if !allowance.CycleEnd.IsZero() {
+		t.Errorf("cycle end = %v, want the zero time", allowance.CycleEnd)
+	}
+}
+
+// TestAllowanceWithNoLimitReportsNoPercentage guards the division: an account
+// Cursor reports no allowance for must not render as 100% used.
+func TestAllowanceWithNoLimitReportsNoPercentage(t *testing.T) {
+	if got := (planAllowance{UsedCents: 10}).UsedPercent(); got != -1 {
+		t.Errorf("used percent = %v, want -1", got)
+	}
+	if got := (planAllowance{LimitCents: 100, UsedCents: 250}).Remaining(); got != 0 {
+		t.Errorf("remaining = %v, want 0", got)
+	}
+}

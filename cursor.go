@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -538,6 +539,93 @@ func (c *cursorClient) usage(ctx context.Context) (accountUsage, error) {
 		})
 	}
 	return out, nil
+}
+
+// planAllowance is what a subscription includes each billing cycle, and how
+// much of it this cycle has drawn. Cents, as Cursor counts them.
+type planAllowance struct {
+	PlanName   string
+	Price      string
+	LimitCents float64
+	UsedCents  float64
+	// CycleEnd is when the allowance returns. Zero when Cursor did not say.
+	CycleStart time.Time
+	CycleEnd   time.Time
+}
+
+// Remaining is what is left of the allowance, floored at zero.
+func (a planAllowance) Remaining() float64 {
+	if left := a.LimitCents - a.UsedCents; left > 0 {
+		return left
+	}
+	return 0
+}
+
+// UsedPercent is the share of the allowance drawn, or -1 when there is no
+// allowance to divide by.
+func (a planAllowance) UsedPercent() float64 {
+	if a.LimitCents <= 0 {
+		return -1
+	}
+	return a.UsedCents / a.LimitCents * 100
+}
+
+// allowance reads the plan and the current billing period.
+//
+// Two calls rather than one: GetPlanInfo names the plan and its price,
+// GetCurrentPeriodUsage carries the numbers that move. A period read that
+// reports its own limit wins over the plan's, because the plan describes what
+// was bought and the period describes what is in force.
+func (c *cursorClient) allowance(ctx context.Context) (planAllowance, error) {
+	var plan struct {
+		PlanInfo struct {
+			PlanName            string  `json:"planName"`
+			IncludedAmountCents float64 `json:"includedAmountCents"`
+			Price               string  `json:"price"`
+			BillingCycleEnd     string  `json:"billingCycleEnd"`
+		} `json:"planInfo"`
+	}
+	var period struct {
+		BillingCycleStart string `json:"billingCycleStart"`
+		BillingCycleEnd   string `json:"billingCycleEnd"`
+		PlanUsage         struct {
+			TotalSpend float64 `json:"totalSpend"`
+			Remaining  float64 `json:"remaining"`
+			Limit      float64 `json:"limit"`
+		} `json:"planUsage"`
+	}
+
+	var out planAllowance
+	if err := c.unary(ctx, c.accountBase, "aiserver.v1.DashboardService/GetPlanInfo", struct{}{}, &plan); err != nil {
+		return out, err
+	}
+	if err := c.unary(ctx, c.accountBase, "aiserver.v1.DashboardService/GetCurrentPeriodUsage", struct{}{}, &period); err != nil {
+		return out, err
+	}
+
+	out.PlanName = plan.PlanInfo.PlanName
+	out.Price = plan.PlanInfo.Price
+	out.LimitCents = plan.PlanInfo.IncludedAmountCents
+	if period.PlanUsage.Limit > 0 {
+		out.LimitCents = period.PlanUsage.Limit
+	}
+	out.UsedCents = period.PlanUsage.TotalSpend
+	out.CycleStart = epochMillis(period.BillingCycleStart)
+	out.CycleEnd = epochMillis(period.BillingCycleEnd)
+	if out.CycleEnd.IsZero() {
+		out.CycleEnd = epochMillis(plan.PlanInfo.BillingCycleEnd)
+	}
+	return out, nil
+}
+
+// epochMillis decodes one of Cursor's millisecond timestamps, which travel as
+// decimal strings. An unparseable or absent value is the zero time, not 1970.
+func epochMillis(raw string) time.Time {
+	ms, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
 }
 
 // profile reads the account's subscription state.
