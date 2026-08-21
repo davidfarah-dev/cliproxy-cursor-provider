@@ -47,6 +47,11 @@ Restart the proxy, open the management panel, and sign in to Cursor from the plu
 The browser flow is Cursor's own; when it completes, the account's models are registered and
 you can use them immediately. Nothing has to be copied out of a Cursor install.
 
+The account then shows up under **Auth Files** like any first-party provider, with health,
+routing priority, and per-credential enable/disable:
+
+![Auth Files with a Cursor credential](docs/images/auth-files-routing.png)
+
 ## Signing in without a browser
 
 For a headless install that cannot run the login, supply a session token instead. Create a
@@ -72,6 +77,8 @@ The panel gains a **Cursor Quota** page, one card per signed-in account: the acc
 and subscription state, its usage-based spend policy, and a per-model table of input, output and
 cache tokens with the actual cost of each, costliest first. Below that, what this gateway itself
 has sent since the plugin last loaded.
+
+![Cursor Quota page](docs/images/cursor-quota.png)
 
 The figures come from `aiserver.v1.DashboardService/GetAggregatedUsageEvents`, the same call
 Cursor's own dashboard makes. The older `GET /auth/usage` endpoint is deliberately not used: it
