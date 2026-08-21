@@ -199,7 +199,8 @@ plugin returns a normal OpenAI `tool_calls` completion and keeps Cursor's bidire
 Pending executions are isolated by credential, downstream session, and tool-call id, so parallel
 sessions and multiple outstanding calls cannot consume one another's results. Each live run sends
 the same five-second client heartbeat as Cursor and aborts after 30 seconds without meaningful
-activity; server heartbeat-only traffic does not keep a stuck turn alive.
+activity; server heartbeat-only traffic does not keep a stuck turn alive. CPA classifies that exact
+stall as request-scoped, so it can retry or fall back without cooling the whole Cursor credential.
 The client executes the tool, sends the following `role: tool` message, and the plugin feeds that
 result back into the same Cursor turn. Cursor then finishes the answer and emits the authoritative
 `turnEnded` usage record. Nothing is executed on the machine serving the gateway; execution stays

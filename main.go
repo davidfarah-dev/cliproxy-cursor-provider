@@ -64,7 +64,7 @@ const (
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.3.5"
+	version  = "0.3.6"
 	author   = "David Farah"
 	repoURL  = "https://github.com/davidfarah2003/cliproxy-cursor-provider"
 
@@ -390,6 +390,14 @@ func authData(stored storedAuth) (pluginapi.AuthData, error) {
 		Metadata: map[string]any{
 			"type":         pluginID,
 			"access_token": stored.AccessToken,
+			// A stalled Cursor attempt is request-scoped, not a broken
+			// credential. Let CPA continue to another auth/provider without
+			// cooling Cursor and causing a wave of auth_unavailable retries.
+			"request_scoped_errors": []map[string]any{{
+				"status": 502,
+				"match":  []string{"Cursor stream produced no meaningful activity"},
+				"action": "continue",
+			}},
 		},
 		// base_url is what binds this provider to the gateway's own
 		// OpenAI-compatible executor, which is the only executor that records

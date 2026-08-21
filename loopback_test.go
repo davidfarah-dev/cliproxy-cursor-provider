@@ -222,6 +222,14 @@ func TestAuthDataAdvertisesTheLoopback(t *testing.T) {
 	if got := auth.Attributes["header:X-Session-Affinity"]; got != "$X-Session-Affinity" {
 		t.Errorf("session forwarding attribute = %q", got)
 	}
+	rules, ok := auth.Metadata["request_scoped_errors"].([]map[string]any)
+	if !ok || len(rules) != 1 || rules[0]["status"] != 502 || rules[0]["action"] != "continue" {
+		t.Errorf("stall classification rules = %#v", auth.Metadata["request_scoped_errors"])
+	}
+	matches, _ := rules[0]["match"].([]string)
+	if len(matches) != 1 || !strings.Contains(matches[0], "no meaningful activity") {
+		t.Errorf("stall match = %#v", matches)
+	}
 	account, ok := endpoint.authIDFromKey(auth.Attributes["api_key"])
 	if !ok {
 		t.Fatal("the api_key on the auth record is not one this endpoint accepts")
