@@ -31,7 +31,7 @@ jobs:
             goos: linux
             goarch: arm64
             ext: so
-          - runner: macos-13
+          - runner: macos-15-intel
             goos: darwin
             goarch: amd64
             ext: dylib
