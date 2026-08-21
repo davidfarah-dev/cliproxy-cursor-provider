@@ -213,6 +213,72 @@ func TestPendingRunsWithoutSessionUseToolCallID(t *testing.T) {
 	}
 }
 
+func nextToolContinuation(t *testing.T, parent context.Context) (runResult, *pendingRun, context.CancelFunc) {
+	t.Helper()
+	closeAllPendingRuns()
+	ctx, cancelPending := context.WithCancel(context.Background())
+	responseReader, responseWriter := io.Pipe()
+	requestReader, requestWriter := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, requestReader) }()
+	pending := &pendingRun{
+		ctx: ctx, cancel: cancelPending, body: responseReader, writer: requestWriter,
+		credentialKey: "account", sessionID: "session",
+	}
+	call, err := registerPendingRun(pending, &execServerMessage{
+		ID: 1, ExecID: "exec-1", MCPArgs: &mcpArgs{ToolCallID: "call-1", ToolName: "bash"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		next, _ := json.Marshal(map[string]any{"execServerMessage": map[string]any{
+			"id": 2, "execId": "exec-2",
+			"mcpArgs": map[string]any{"toolCallId": "call-2", "toolName": "bash", "args": map[string]any{"command": "next"}},
+		}})
+		_, _ = responseWriter.Write(frame(next))
+	}()
+	requestParent, cancelParent := context.WithCancel(parent)
+	chat := chatRequest{Model: "model", Messages: []chatMessage{{
+		Role: "tool", ToolCallID: call.ID, Content: json.RawMessage(`"first result"`),
+	}}}
+	_, _, res, err := runChat(requestParent, storedAuth{AccessToken: "token", AuthID: "account"}, chat, "model", "session")
+	if err != nil {
+		cancelParent()
+		t.Fatal(err)
+	}
+	if res.ToolCall == nil || res.ToolCall.ID != "call-2" || res.handoff == nil {
+		cancelParent()
+		t.Fatalf("second tool result = %+v handoff=%v", res.ToolCall, res.handoff != nil)
+	}
+	return res, pending, cancelParent
+}
+
+func TestSecondToolCallCancellationRemainsAttachedUntilDelivery(t *testing.T) {
+	res, pending, cancelParent := nextToolContinuation(t, context.Background())
+	defer closeAllPendingRuns()
+	cancelParent()
+	select {
+	case <-pending.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("second tool response detached before delivery")
+	}
+	if res.handoff == nil {
+		t.Fatal("missing second-tool handoff")
+	}
+}
+
+func TestSecondToolCallDetachesAfterDeliveryCommit(t *testing.T) {
+	res, pending, cancelParent := nextToolContinuation(t, context.Background())
+	defer closeAllPendingRuns()
+	res.commitHandoff()
+	cancelParent()
+	select {
+	case <-pending.ctx.Done():
+		t.Fatal("delivered second tool response remained attached to old request")
+	case <-time.After(25 * time.Millisecond):
+	}
+}
+
 func TestToolResultRequestCancellationStopsPendingCursorRun(t *testing.T) {
 	closeAllPendingRuns()
 	t.Cleanup(closeAllPendingRuns)

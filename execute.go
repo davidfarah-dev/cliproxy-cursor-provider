@@ -66,12 +66,18 @@ func runChat(parent context.Context, stored storedAuth, chat chatRequest, reques
 			}
 			stop := context.AfterFunc(parent, pending.cancel)
 			res, err := resumePendingRun(pending, result)
-			stop()
 			if err != nil {
+				stop()
 				return "", "", runResult{}, err
 			}
-			// A second tool call is another deliberate cross-request handoff.
-			// registerPendingRun has already parked it under the new call id.
+			if res.ToolCall != nil {
+				// A second tool call is another deliberate cross-request handoff.
+				// Keep this request's cancellation attached until the handler has
+				// successfully delivered that new tool-call response.
+				res.handoff = func() { stop() }
+			} else {
+				stop()
+			}
 			return requested, "chatcmpl-" + newUUID(), res, nil
 		}
 		// Another provider may have produced this tool call before CPA fell
