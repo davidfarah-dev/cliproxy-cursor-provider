@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // reconfigureBody builds the request the host actually sends with
@@ -110,6 +111,51 @@ func TestConfigAliases(t *testing.T) {
 	}
 	if got := resolveModel(models, "composer-2.5", "high"); got != "composer-2.5" {
 		t.Errorf("resolveModel(non-alias) = %q", got)
+	}
+}
+
+func TestClientForReusesExactCredentialAndReplacesChangedInputs(t *testing.T) {
+	clearCursorClients()
+	t.Cleanup(clearCursorClients)
+	t.Cleanup(func() {
+		mu.Lock()
+		current = config{}
+		mu.Unlock()
+	})
+
+	mu.Lock()
+	current = config{Timeout: 30}
+	mu.Unlock()
+	stored := storedAuth{AccessToken: "token-a", MachineID: "machine", MacMachineID: "mac"}
+	first := clientFor(stored)
+	if second := clientFor(stored); second != first {
+		t.Fatal("same credential rebuilt its client; model catalog cache would never be reused")
+	}
+	if changed := clientFor(storedAuth{AccessToken: "token-b", MachineID: "machine", MacMachineID: "mac"}); changed == first {
+		t.Fatal("changed token reused the old credential client")
+	}
+	if changed := clientFor(storedAuth{AccessToken: "token-a", MachineID: "other", MacMachineID: "mac"}); changed == first {
+		t.Fatal("changed device identity reused the old client")
+	}
+
+	mu.Lock()
+	current.Timeout = 31
+	mu.Unlock()
+	if changed := clientFor(stored); changed == first || changed.http.Timeout != 31*time.Second {
+		t.Fatalf("timeout change did not replace client: same=%t timeout=%v", changed == first, changed.http.Timeout)
+	}
+}
+
+func TestApplyConfigClearsClientPool(t *testing.T) {
+	clearCursorClients()
+	t.Cleanup(clearCursorClients)
+	stored := storedAuth{AccessToken: "token", MachineID: "machine", MacMachineID: "mac"}
+	first := clientFor(stored)
+	if err := applyConfig(reconfigureBody("timeout_seconds: 45\n")); err != nil {
+		t.Fatal(err)
+	}
+	if second := clientFor(stored); second == first {
+		t.Fatal("reconfigure retained a client built from stale settings")
 	}
 }
 

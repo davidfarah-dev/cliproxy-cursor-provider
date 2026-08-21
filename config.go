@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,8 +122,9 @@ func applyConfig(body []byte) error {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
 	current = cfg
+	mu.Unlock()
+	clearCursorClients()
 	return nil
 }
 
@@ -142,9 +145,39 @@ func resolveCredential(storageJSON []byte) (storedAuth, error) {
 	return storedAuth{}, errNoCredential
 }
 
-// clientFor builds a protocol client for one credential.
+var (
+	clientMu   sync.Mutex
+	clientPool = map[string]*cursorClient{}
+)
+
+// clientFor reuses one protocol client per exact credential/device/timeout
+// tuple. Its GetUsableModels result is cached on that client, so rebuilding a
+// client per request would silently turn the cache into a no-op and add a
+// catalog round trip before every inference.
 func clientFor(stored storedAuth) *cursorClient {
-	return newCursorClient(stored.AccessToken, stored.MachineID, stored.MacMachineID, snapshot().timeout())
+	timeout := snapshot().timeout()
+	key := cursorClientKey(stored, timeout)
+	clientMu.Lock()
+	defer clientMu.Unlock()
+	if client := clientPool[key]; client != nil {
+		return client
+	}
+	client := newCursorClient(stored.AccessToken, stored.MachineID, stored.MacMachineID, timeout)
+	clientPool[key] = client
+	return client
+}
+
+func cursorClientKey(stored storedAuth, timeout time.Duration) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{
+		stored.AccessToken, stored.MachineID, stored.MacMachineID, timeout.String(),
+	}, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+func clearCursorClients() {
+	clientMu.Lock()
+	clientPool = map[string]*cursorClient{}
+	clientMu.Unlock()
 }
 
 // httpClient is the plain client used for the account plane, where no Cursor

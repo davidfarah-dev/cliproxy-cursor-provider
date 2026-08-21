@@ -64,7 +64,7 @@ const (
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.3.2"
+	version  = "0.3.3"
 	author   = "David Farah"
 	repoURL  = "https://github.com/davidfarah2003/cliproxy-cursor-provider"
 
@@ -143,7 +143,10 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() { closeAllPendingRuns() }
+func cliproxyPluginShutdown() {
+	closeAllPendingRuns()
+	clearCursorClients()
+}
 
 // writeResponse hands the host a copy it owns; it frees it through
 // cliproxyPluginFree.

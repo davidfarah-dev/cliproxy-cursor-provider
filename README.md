@@ -123,6 +123,10 @@ Each signed-in account contributes its own availability catalog, fetched from th
 backend refuses, **that account registers no models at all** rather than advertising names the
 gateway would then fail to serve.
 
+The Cursor model list is cached on one client per exact credential/device configuration, so normal
+requests do not pay another `GetUsableModels` round trip before inference. Reconfiguring the plugin
+or changing the token, device identity, or timeout replaces that client.
+
 Capabilities are resolved separately from the original model owner's catalog through
 [models.dev](https://models.dev): OpenAI for GPT, Anthropic for Claude, Google for Gemini, xAI for
 Grok, and the corresponding owners for GLM, DeepSeek, and Kimi. Successful metadata is cached for
