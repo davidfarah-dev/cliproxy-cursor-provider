@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,6 +63,78 @@ func TestResumePendingRunFeedsToolResultBackToCursor(t *testing.T) {
 	}
 	if frames[1]["execClientControlMessage"] == nil {
 		t.Errorf("missing stream close: %+v", frames[1])
+	}
+}
+
+func TestPendingRunSendsClientHeartbeats(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	requestReader, requestWriter := io.Pipe()
+	pending := &pendingRun{ctx: ctx, cancel: cancel, writer: requestWriter}
+	defer pending.close()
+	pending.startHeartbeats(5 * time.Millisecond)
+
+	frames := make(chan map[string]any, 1)
+	go func() {
+		_ = readFrames(requestReader, func(_ byte, payload []byte) bool {
+			var message map[string]any
+			_ = json.Unmarshal(payload, &message)
+			frames <- message
+			return false
+		})
+	}()
+	select {
+	case message := <-frames:
+		if message["clientHeartbeat"] == nil {
+			t.Fatalf("heartbeat frame = %+v", message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no client heartbeat")
+	}
+}
+
+func TestPendingRunStallsOnHeartbeatsOnly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	clientSide, serverSide := io.Pipe()
+	pending := &pendingRun{ctx: ctx, cancel: cancel, body: clientSide}
+	defer pending.close()
+	go func() {
+		for range 10 {
+			raw, _ := json.Marshal(update("heartbeat", map[string]any{}))
+			if _, err := serverSide.Write(frame(raw)); err != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	started := time.Now()
+	_, _, err := pending.readPhase(20 * time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "no meaningful activity") {
+		t.Fatalf("stall error = %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
+		t.Fatalf("stall took %v", elapsed)
+	}
+}
+
+func TestPendingRunMeaningfulActivityResetsStall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	clientSide, serverSide := io.Pipe()
+	pending := &pendingRun{ctx: ctx, cancel: cancel, body: clientSide}
+	defer pending.close()
+	go func() {
+		time.Sleep(12 * time.Millisecond)
+		text, _ := json.Marshal(update("textDelta", map[string]any{"text": "ok"}))
+		_, _ = serverSide.Write(frame(text))
+		time.Sleep(12 * time.Millisecond)
+		ended, _ := json.Marshal(update("turnEnded", map[string]any{"inputTokens": "1"}))
+		_, _ = serverSide.Write(frame(ended))
+	}()
+	res, _, err := pending.readPhase(20 * time.Millisecond)
+	if err != nil {
+		t.Fatalf("meaningful stream stalled: %v", err)
+	}
+	if res.Text != "ok" {
+		t.Errorf("text = %q", res.Text)
 	}
 }
 

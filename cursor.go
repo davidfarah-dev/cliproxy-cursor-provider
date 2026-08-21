@@ -208,8 +208,9 @@ func (c *cursorClient) run(ctx context.Context, cancel context.CancelFunc, crede
 		credentialKey: credentialKey,
 		sessionID:     sessionID,
 	}
+	pending.startHeartbeats(cursorHeartbeatInterval)
 
-	res, exec, err := readCursorPhase(body)
+	res, exec, err := pending.readPhase(cursorStallTimeout)
 	if err != nil {
 		pending.close()
 		return res, err
@@ -227,7 +228,7 @@ func (c *cursorClient) run(ctx context.Context, cancel context.CancelFunc, crede
 	return res, nil
 }
 
-func readCursorPhase(body io.Reader) (runResult, *execServerMessage, error) {
+func readCursorPhase(body io.Reader, activity func(meaningful bool)) (runResult, *execServerMessage, error) {
 	var res runResult
 	var text, thinking bytes.Buffer
 	var streamErr error
@@ -239,6 +240,10 @@ func readCursorPhase(body io.Reader) (runResult, *execServerMessage, error) {
 		var f serverFrame
 		if json.Unmarshal(payload, &f) != nil {
 			return true // forward compatibility: skip frames we cannot parse
+		}
+		meaningful := f.ExecServerMessage != nil || f.InteractionUpdate == nil || f.InteractionUpdate.Heartbeat == nil
+		if activity != nil {
+			activity(meaningful)
 		}
 		if len(f.Error) > 0 && string(f.Error) != "null" {
 			streamErr = fmt.Errorf("run: %s", truncate(string(f.Error), 300))
@@ -458,6 +463,7 @@ type serverFrame struct {
 	InteractionUpdate *struct {
 		TextDelta     *struct{ Text string } `json:"textDelta"`
 		ThinkingDelta *struct{ Text string } `json:"thinkingDelta"`
+		Heartbeat     *struct{}              `json:"heartbeat"`
 		TurnEnded     *turnEnded             `json:"turnEnded"`
 		// ToolCallStarted means the server is waiting on this client to run a
 		// tool. This gateway never answers one, so the turn cannot complete.

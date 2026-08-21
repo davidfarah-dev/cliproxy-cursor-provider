@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 // pendingRun holds one live Cursor bidi stream while the OpenAI client executes
@@ -21,8 +22,14 @@ type pendingRun struct {
 	sessionID     string
 	toolCallID    string
 	exec          execServerMessage
+	writeMu       sync.Mutex
 	once          sync.Once
 }
+
+const (
+	cursorHeartbeatInterval = 5 * time.Second
+	cursorStallTimeout      = 30 * time.Second
+)
 
 func (p *pendingRun) close() {
 	if p == nil {
@@ -106,6 +113,80 @@ func takePendingRun(credentialKey, sessionID, toolCallID string) *pendingRun {
 	return pending
 }
 
+func (p *pendingRun) startHeartbeats(interval time.Duration) {
+	if p == nil || interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-ticker.C:
+				if err := p.writeMessage(map[string]any{"clientHeartbeat": map[string]any{}}); err != nil {
+					p.cancel()
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (p *pendingRun) readPhase(timeout time.Duration) (runResult, *execServerMessage, error) {
+	var empty runResult
+	if p == nil || p.body == nil {
+		return empty, nil, errors.New("Cursor run has no response stream")
+	}
+	if timeout <= 0 {
+		return readCursorPhase(p.body, nil)
+	}
+	touch := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	fired := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-touch:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(timeout)
+			case <-timer.C:
+				close(fired)
+				_ = p.body.Close()
+				return
+			case <-stop:
+				return
+			case <-p.ctx.Done():
+				return
+			}
+		}
+	}()
+	res, exec, err := readCursorPhase(p.body, func(meaningful bool) {
+		if !meaningful {
+			return
+		}
+		select {
+		case touch <- struct{}{}:
+		default:
+		}
+	})
+	close(stop)
+	select {
+	case <-fired:
+		return res, exec, fmt.Errorf("Cursor stream produced no meaningful activity for %s", timeout)
+	default:
+		return res, exec, err
+	}
+}
+
 func resumePendingRun(pending *pendingRun, result toolResult) (runResult, error) {
 	var empty runResult
 	if pending == nil {
@@ -123,7 +204,7 @@ func resumePendingRun(pending *pendingRun, result toolResult) (runResult, error)
 	}
 
 	for {
-		res, exec, err := readCursorPhase(pending.body)
+		res, exec, err := pending.readPhase(cursorStallTimeout)
 		if err != nil {
 			pending.close()
 			return res, err
@@ -175,21 +256,26 @@ func sendToolResult(pending *pendingRun, result toolResult) error {
 			},
 		}
 	}
-	if err := writePendingFrame(pending.writer, message); err != nil {
+	if err := pending.writeMessage(message); err != nil {
 		return err
 	}
-	return writePendingFrame(pending.writer, map[string]any{
+	return pending.writeMessage(map[string]any{
 		"execClientControlMessage": map[string]any{
 			"streamClose": map[string]any{"id": pending.exec.ID},
 		},
 	})
 }
 
-func writePendingFrame(writer *io.PipeWriter, message any) error {
+func (p *pendingRun) writeMessage(message any) error {
+	if p == nil || p.writer == nil {
+		return errors.New("Cursor run has no writable request stream")
+	}
 	raw, err := json.Marshal(message)
 	if err != nil {
 		return err
 	}
-	_, err = writer.Write(frame(raw))
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_, err = p.writer.Write(frame(raw))
 	return err
 }

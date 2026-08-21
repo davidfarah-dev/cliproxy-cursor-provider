@@ -152,8 +152,14 @@ emits both:
 - `execServerMessage.mcpArgs`, carrying the exact tool name, call id, and decoded arguments.
 
 The client replies on the request side of the same HTTP/2 stream with
-`execClientMessage.mcpResult`, then `execClientControlMessage.streamClose` for that exec id. The
-server resumes inference and eventually emits `turnEnded` with accounting for the entire loop.
+`execClientMessage.mcpResult`, then `execClientControlMessage.streamClose` for that exec id. It also
+sends `clientHeartbeat` every five seconds, matching Cursor's client. The server resumes inference
+and eventually emits `turnEnded` with accounting for the entire loop.
+
+Cursor's own agent client aborts a stream after 30 seconds without meaningful activity. The bridge
+uses the same guard: text, thinking, tool, error, and terminal frames reset it; server heartbeat-only
+traffic does not. This bounds a stuck run without shortening the overall timeout of a long but active
+turn.
 
 The OpenAI bridge uses this to keep execution on the downstream coding client: it returns a normal
 `tool_calls` assistant message, holds the Cursor stream open, consumes the following `role: tool`

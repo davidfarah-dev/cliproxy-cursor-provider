@@ -64,7 +64,7 @@ const (
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.3.4"
+	version  = "0.3.5"
 	author   = "David Farah"
 	repoURL  = "https://github.com/davidfarah2003/cliproxy-cursor-provider"
 
