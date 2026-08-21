@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,8 +34,12 @@ func connectStream(t *testing.T, updates ...map[string]any) http.HandlerFunc {
 
 func testClient(t *testing.T, handler http.Handler) (*cursorClient, func()) {
 	t.Helper()
-	server := httptest.NewServer(handler)
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	c := newCursorClient("test-token", "machine", "mac", 10*time.Second)
+	c.http = server.Client()
+	c.http.Timeout = 10 * time.Second
 	c.agentBase = server.URL
 	c.accountBase = server.URL
 	// Pre-seed the catalog so run() does not need a model lookup round trip.
@@ -43,6 +49,11 @@ func testClient(t *testing.T, handler http.Handler) (*cursorClient, func()) {
 
 func update(kind string, body map[string]any) map[string]any {
 	return map[string]any{"interactionUpdate": map[string]any{kind: body}}
+}
+
+func testRun(c *cursorClient, prompt, sessionID string, tools []chatTool) (runResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return c.run(ctx, cancel, "test-credential", "test-model", "", prompt, sessionID, tools)
 }
 
 // A completed turn yields its text, its reasoning and the backend's counts.
@@ -59,7 +70,7 @@ func TestRunAssemblesACompletedTurn(t *testing.T) {
 	))
 	defer done()
 
-	res, err := c.run(context.Background(), "test-model", "", "hi")
+	res, err := testRun(c, "hi", "", nil)
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -75,25 +86,118 @@ func TestRunAssemblesACompletedTurn(t *testing.T) {
 	}
 }
 
-// The defect this guards: the server asks the client to run a tool, this
-// gateway never answers, and the turn never closes. Returning the partial text
-// as a success hands the caller a sentence that stops mid-thought and a token
-// count of zero, indistinguishable from a genuinely short reply.
-func TestRunRefusesATurnThatNeverEnded(t *testing.T) {
-	c, done := testClient(t, connectStream(t,
-		update("textDelta", map[string]any{"text": "I will verify with a quick"}),
-		update("toolCallStarted", map[string]any{"toolName": "run_terminal_cmd"}),
-	))
+// Cursor tool requests are returned to the OpenAI client immediately, while the
+// live bidi stream stays parked for the following tool-result turn.
+func TestRunReturnsAToolCallImmediately(t *testing.T) {
+	toolSeen := make(chan struct{})
+	unblock := make(chan struct{})
+	c, done := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/connect+json")
+		w.WriteHeader(http.StatusOK)
+		for _, u := range []map[string]any{
+			update("toolCallStarted", map[string]any{
+				"callId": "call-1",
+				"toolCall": map[string]any{"mcpToolCall": map[string]any{"args": map[string]any{
+					"toolCallId": "call-1", "toolName": "bash", "args": map[string]any{"command": "printf ok"},
+				}}},
+			}),
+			{"execServerMessage": map[string]any{
+				"id": 7, "execId": "exec-1",
+				"mcpArgs": map[string]any{"toolCallId": "call-1", "toolName": "bash", "args": map[string]any{"command": "printf ok"}},
+			}},
+		} {
+			raw, _ := json.Marshal(u)
+			_, _ = w.Write(frame(raw))
+		}
+		close(toolSeen)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-unblock
+	}))
+	defer func() { close(unblock); done() }()
+
+	started := time.Now()
+	res, err := testRun(c, "hi", "tool-session", nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("tool request took %v", elapsed)
+	}
+	<-toolSeen
+	if res.ToolCall == nil {
+		t.Fatal("no tool call returned")
+	}
+	if res.ToolCall.Name != "bash" || res.ToolCall.Arguments != `{"command":"printf ok"}` {
+		t.Errorf("tool call = %+v", res.ToolCall)
+	}
+}
+
+func TestRunCarriesStableConversationIdentityAndClientTools(t *testing.T) {
+	var got struct {
+		RunRequest struct {
+			ConversationID string `json:"conversationId"`
+			AgentSessionID string `json:"agentSessionId"`
+			Harness        string `json:"harness"`
+			MCPTools       struct {
+				Tools []struct {
+					Name               string         `json:"name"`
+					ProviderIdentifier string         `json:"providerIdentifier"`
+					ToolName           string         `json:"toolName"`
+					InputSchema        map[string]any `json:"inputSchema"`
+				} `json:"mcpTools"`
+			} `json:"mcpTools"`
+		} `json:"runRequest"`
+	}
+	c, done := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var decodeErr error
+		decodeDone := make(chan struct{})
+		go func() {
+			defer close(decodeDone)
+			var header [5]byte
+			if _, decodeErr = io.ReadFull(r.Body, header[:]); decodeErr != nil {
+				return
+			}
+			payload := make([]byte, binary.BigEndian.Uint32(header[1:]))
+			if _, decodeErr = io.ReadFull(r.Body, payload); decodeErr != nil {
+				return
+			}
+			decodeErr = json.Unmarshal(payload, &got)
+		}()
+		w.Header().Set("Content-Type", "application/connect+json")
+		ended, _ := json.Marshal(update("turnEnded", map[string]any{"inputTokens": "1"}))
+		_, _ = w.Write(frame(ended))
+		<-decodeDone
+		if decodeErr != nil {
+			t.Errorf("decode run request: %v", decodeErr)
+		}
+	}))
 	defer done()
 
-	res, err := c.run(context.Background(), "test-model", "", "hi")
-	if err == nil {
-		t.Fatalf("run returned a partial answer as success: %q", res.Text)
+	var tools []chatTool
+	if err := json.Unmarshal([]byte(`[{"type":"function","function":{"name":"bash","description":"run a command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}]`), &tools); err != nil {
+		t.Fatalf("decode tools: %v", err)
 	}
-	for _, want := range []string{"run_terminal_cmd", "does not run tools"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error does not mention %q: %v", want, err)
-		}
+	if _, err := testRun(c, "hi", "opaque-session", tools); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	wantID := cursorConversationID("opaque-session")
+	if got.RunRequest.ConversationID != wantID || got.RunRequest.AgentSessionID != wantID {
+		t.Errorf("conversation ids = %q/%q; want %q", got.RunRequest.ConversationID, got.RunRequest.AgentSessionID, wantID)
+	}
+	if got.RunRequest.Harness != "pi" {
+		t.Errorf("harness = %q; want pi", got.RunRequest.Harness)
+	}
+	if len(got.RunRequest.MCPTools.Tools) != 1 {
+		t.Fatalf("mcp tools = %+v", got.RunRequest.MCPTools.Tools)
+	}
+	tool := got.RunRequest.MCPTools.Tools[0]
+	if tool.Name != "openai-bash" || tool.ProviderIdentifier != "openai" || tool.ToolName != "bash" {
+		t.Errorf("tool mapping = %+v", tool)
+	}
+	if tool.InputSchema["type"] != "object" {
+		t.Errorf("tool schema = %+v", tool.InputSchema)
 	}
 }
 
@@ -104,7 +208,7 @@ func TestRunRefusesATruncatedStream(t *testing.T) {
 	))
 	defer done()
 
-	if _, err := c.run(context.Background(), "test-model", "", "hi"); err == nil {
+	if _, err := testRun(c, "hi", "", nil); err == nil {
 		t.Fatal("a stream that ended mid-answer was reported as success")
 	} else if !strings.Contains(err.Error(), "without closing the turn") {
 		t.Errorf("unexpected error: %v", err)
@@ -118,7 +222,7 @@ func TestRunSurfacesAnErrorFrame(t *testing.T) {
 	))
 	defer done()
 
-	_, err := c.run(context.Background(), "test-model", "", "hi")
+	_, err := testRun(c, "hi", "", nil)
 	if err == nil {
 		t.Fatal("an error frame was swallowed")
 	}
@@ -138,7 +242,7 @@ func TestRunIgnoresUnknownFrames(t *testing.T) {
 	))
 	defer done()
 
-	res, err := c.run(context.Background(), "test-model", "", "hi")
+	res, err := testRun(c, "hi", "", nil)
 	if err != nil {
 		t.Fatalf("an unknown frame broke the turn: %v", err)
 	}
@@ -159,7 +263,7 @@ func TestRequestHeaders(t *testing.T) {
 	}))
 	defer done()
 
-	if _, err := c.run(context.Background(), "test-model", "", "hi"); err != nil {
+	if _, err := testRun(c, "hi", "stable-session", nil); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if got.Get("authorization") != "bearer test-token" {
@@ -170,6 +274,9 @@ func TestRequestHeaders(t *testing.T) {
 	}
 	if got.Get("x-cursor-client-version") == "" {
 		t.Errorf("missing x-cursor-client-version")
+	}
+	if want := cursorConversationID("stable-session"); got.Get("x-session-id") != want {
+		t.Errorf("x-session-id = %q; want stable session %q", got.Get("x-session-id"), want)
 	}
 
 	// <unpadded base64url of 6 bytes = 8 chars><machineId>/<macMachineId>
@@ -200,7 +307,7 @@ func TestTokenIsNotInTheURL(t *testing.T) {
 	}))
 	defer done()
 
-	if _, err := c.run(context.Background(), "test-model", "", "hi"); err != nil {
+	if _, err := testRun(c, "hi", "", nil); err != nil {
 		t.Fatalf("run: %v", err)
 	}
 	if strings.Contains(gotURL, "test-token") {
@@ -217,7 +324,7 @@ func TestUpstreamErrorDoesNotLeakTheToken(t *testing.T) {
 	}))
 	defer done()
 
-	_, err := c.run(context.Background(), "test-model", "", "hi")
+	_, err := testRun(c, "hi", "", nil)
 	if err == nil {
 		t.Fatal("an HTTP 401 was reported as success")
 	}

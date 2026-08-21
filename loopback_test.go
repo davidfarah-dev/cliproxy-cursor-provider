@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,27 @@ func TestLoopbackRefusesAKeyItDidNotMint(t *testing.T) {
 // The account half of the key is how a request that arrives here says which
 // signed-in account the scheduler picked, so it has to survive the round trip
 // intact, including ids that carry the separator this key format uses.
+func TestLoopbackAcceptsStableSessionHeaders(t *testing.T) {
+	for name, want := range map[string]string{
+		"X-Session-Affinity":  "affinity-session",
+		"X-Session-ID":        "session-id",
+		"X-Client-Request-Id": "request-id",
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			req.Header.Set(name, want)
+			if got := requestSessionID(req); got != want {
+				t.Errorf("requestSessionID() = %q; want %q", got, want)
+			}
+		})
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("X-Session-Affinity", "bad\nsession")
+	if got := requestSessionID(req); got != "" {
+		t.Errorf("control-bearing session was accepted: %q", got)
+	}
+}
+
 func TestLoopbackKeyNamesTheAccount(t *testing.T) {
 	endpoint, err := loopbackEndpoint()
 	if err != nil {
@@ -193,6 +215,12 @@ func TestAuthDataAdvertisesTheLoopback(t *testing.T) {
 	}
 	if !strings.HasPrefix(auth.Attributes["base_url"], "http://127.0.0.1:") {
 		t.Errorf("base_url is not loopback: %q", auth.Attributes["base_url"])
+	}
+	if auth.Attributes["priority"] != "-100" {
+		t.Errorf("priority = %q; Cursor must be a lower-tier fallback", auth.Attributes["priority"])
+	}
+	if got := auth.Attributes["header:X-Session-Affinity"]; got != "$X-Session-Affinity" {
+		t.Errorf("session forwarding attribute = %q", got)
 	}
 	account, ok := endpoint.authIDFromKey(auth.Attributes["api_key"])
 	if !ok {

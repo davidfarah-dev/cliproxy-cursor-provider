@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -11,12 +14,24 @@ import (
 type chatRequest struct {
 	Model           string        `json:"model"`
 	ReasoningEffort string        `json:"reasoning_effort"`
+	PromptCacheKey  string        `json:"prompt_cache_key"`
 	Messages        []chatMessage `json:"messages"`
+	Tools           []chatTool    `json:"tools"`
 }
 
 type chatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCallID string          `json:"tool_call_id"`
+}
+
+type chatTool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
 }
 
 // runChat runs one turn for a credential and returns the model name to echo,
@@ -24,22 +39,36 @@ type chatMessage struct {
 //
 // The reply names the model the client asked for, not the one an alias resolved
 // to, so an alias is invisible to the caller.
-func runChat(stored storedAuth, chat chatRequest, requestedModel string) (string, string, runResult, error) {
+func runChat(stored storedAuth, chat chatRequest, requestedModel, sessionID string) (string, string, runResult, error) {
 	rememberCredential(stored)
 
 	requested := strings.TrimSpace(requestedModel)
 	if requested == "" {
 		requested = chat.Model
 	}
-	prompt := flattenMessages(chat.Messages)
-	if prompt == "" {
-		return "", "", runResult{}, errors.New("no prompt content in messages")
+	sessionID = firstSessionID(sessionID, chat.PromptCacheKey)
+	ctx, cancel := requestContext(snapshot().timeout())
+	credentialKey := storedCredentialKey(stored)
+	if result, ok := lastToolResult(chat.Messages); ok {
+		pending := takePendingRun(credentialKey, sessionID, result.ToolCallID)
+		if pending == nil {
+			cancel()
+			return "", "", runResult{}, fmt.Errorf("no pending Cursor turn for tool result %q", result.ToolCallID)
+		}
+		res, err := resumePendingRun(pending, result)
+		if err != nil {
+			cancel()
+			return "", "", runResult{}, err
+		}
+		return requested, "chatcmpl-" + newUUID(), res, nil
 	}
 
-	ctx, cancel := requestContext(snapshot().timeout())
-	defer cancel()
-
-	res, err := clientFor(stored).run(ctx, requested, chat.ReasoningEffort, prompt)
+	prompt := flattenMessages(chat.Messages)
+	if prompt == "" {
+		cancel()
+		return "", "", runResult{}, errors.New("no prompt content in messages")
+	}
+	res, err := clientFor(stored).run(ctx, cancel, credentialKey, requested, chat.ReasoningEffort, prompt, sessionID, chat.Tools)
 	if err != nil {
 		return "", "", runResult{}, err
 	}
@@ -49,6 +78,39 @@ func runChat(stored storedAuth, chat chatRequest, requestedModel string) (string
 // flattenMessages collapses an OpenAI message array into a single prompt. The
 // agent backend takes one user message per turn rather than a conversation
 // array, so a multi-turn exchange is rendered as labelled text.
+type toolResult struct {
+	ToolCallID string
+	Content    json.RawMessage
+	IsError    bool
+}
+
+func lastToolResult(messages []chatMessage) (toolResult, bool) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		message := messages[i]
+		if message.Role != "tool" || strings.TrimSpace(message.ToolCallID) == "" {
+			continue
+		}
+		return toolResult{ToolCallID: cleanToolCallID(message.ToolCallID), Content: message.Content}, true
+	}
+	return toolResult{}, false
+}
+
+func (r toolResult) text() string {
+	text := contentText(r.Content)
+	if text == "" {
+		return "(tool returned no text)"
+	}
+	return text
+}
+
+func storedCredentialKey(stored storedAuth) string {
+	if id := strings.TrimSpace(stored.AuthID); id != "" {
+		return id
+	}
+	sum := sha256.Sum256([]byte(stored.AccessToken))
+	return hex.EncodeToString(sum[:16])
+}
+
 func flattenMessages(messages []chatMessage) string {
 	var b strings.Builder
 	for _, m := range messages {
@@ -65,6 +127,8 @@ func flattenMessages(messages []chatMessage) string {
 		case "assistant":
 			b.WriteString("\n\nAssistant: ")
 			b.WriteString(text)
+		case "tool":
+			continue
 		default:
 			b.WriteString("\n\n")
 			b.WriteString(text)
@@ -107,8 +171,20 @@ func contentText(raw json.RawMessage) string {
 // forwards the text.
 func completionJSON(model, id string, res runResult) []byte {
 	message := map[string]any{"role": "assistant", "content": res.Text}
+	finishReason := "stop"
 	if res.Thinking != "" {
 		message["reasoning_content"] = res.Thinking
+	}
+	if res.ToolCall != nil {
+		finishReason = "tool_calls"
+		message["tool_calls"] = []map[string]any{{
+			"id":   res.ToolCall.ID,
+			"type": "function",
+			"function": map[string]any{
+				"name":      res.ToolCall.Name,
+				"arguments": res.ToolCall.Arguments,
+			},
+		}}
 	}
 
 	raw, _ := json.Marshal(map[string]any{
@@ -119,7 +195,7 @@ func completionJSON(model, id string, res runResult) []byte {
 		"choices": []map[string]any{{
 			"index":         0,
 			"message":       message,
-			"finish_reason": "stop",
+			"finish_reason": finishReason,
 		}},
 		"usage": usageBlock(res.Usage),
 	})
@@ -181,9 +257,26 @@ func streamFrames(model, id string, res runResult) [][]byte {
 	if res.Thinking != "" {
 		frames = append(frames, delta(map[string]any{"reasoning_content": res.Thinking}, nil))
 	}
+	if res.ToolCall != nil {
+		frames = append(frames,
+			delta(map[string]any{"tool_calls": []map[string]any{{
+				"index": 0,
+				"id":    res.ToolCall.ID,
+				"type":  "function",
+				"function": map[string]any{
+					"name":      res.ToolCall.Name,
+					"arguments": res.ToolCall.Arguments,
+				},
+			}}}, nil),
+			delta(map[string]any{}, "tool_calls"),
+		)
+	} else {
+		frames = append(frames,
+			delta(map[string]any{"content": res.Text}, nil),
+			delta(map[string]any{}, "stop"),
+		)
+	}
 	frames = append(frames,
-		delta(map[string]any{"content": res.Text}, nil),
-		delta(map[string]any{}, "stop"),
 		// A usage frame, the way include_usage renders one. Without it the
 		// gateway records the request with no tokens against it.
 		frame(map[string]any{"choices": []map[string]any{}, "usage": usageBlock(res.Usage)}),

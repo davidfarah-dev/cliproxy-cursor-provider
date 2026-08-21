@@ -2,9 +2,10 @@
   "id": "cursor",
   "name": "Cursor Provider",
   "description": "Exposes the models on a Cursor subscription to any OpenAI-compatible client, by speaking Cursor's agent backend directly.",
-  "author": "Cotal-AI",
-  "repository": "https://github.com/Cotal-AI/cliproxy-cursor-provider",
-  "homepage": "https://github.com/Cotal-AI/cliproxy-cursor-provider",
+  "author": "davidfarah2003",
+  "repository": "https://github.com/davidfarah2003/cliproxy-cursor-provider",
+  "logo": "https://raw.githubusercontent.com/davidfarah2003/cliproxy-cursor-provider/master/logo.svg",
+  "homepage": "https://github.com/davidfarah2003/cliproxy-cursor-provider",
   "license": "MIT",
-  "tags": ["provider"]
+  "tags": ["Provider", "Cursor", "OAuth", "Usage", "Quota"]
 }

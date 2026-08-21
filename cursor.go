@@ -10,10 +10,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -88,6 +90,13 @@ type runResult struct {
 	Text     string
 	Thinking string
 	Usage    tokenUsage
+	ToolCall *clientToolCall
+}
+
+type clientToolCall struct {
+	ID        string
+	Name      string
+	Arguments string
 }
 
 func newCursorClient(token, machineID, macMachineID string, timeout time.Duration) *cursorClient {
@@ -150,18 +159,20 @@ func (c *cursorClient) modelFor(ctx context.Context, id, effort string) (cursorM
 
 // run executes one turn and returns the assistant's answer with its token usage.
 //
-// The stream is bidirectional because the server may ask the client to execute
-// tools. Those requests are ignored, so nothing is ever run on the host serving
-// the gateway.
-func (c *cursorClient) run(ctx context.Context, model, effort, prompt string) (runResult, error) {
+// Cursor receives the caller's tools as MCP definitions, which makes its agent
+// ask for the same tools Pi advertised. A requested tool pauses this live bidi
+// stream; the next OpenAI turn supplies the tool result and resumes it.
+func (c *cursorClient) run(ctx context.Context, cancel context.CancelFunc, credentialKey, model, effort, prompt, sessionID string, tools []chatTool) (runResult, error) {
 	var res runResult
 
 	details, err := c.modelFor(ctx, model, effort)
 	if err != nil {
+		cancel()
 		return res, err
 	}
 
-	payload, err := json.Marshal(map[string]any{"runRequest": map[string]any{
+	conversationID := cursorConversationID(sessionID)
+	runRequest := map[string]any{
 		// conversationState is required even when empty; omitting it fails with
 		// "Conversation state is required".
 		"conversationState": struct{}{},
@@ -169,25 +180,62 @@ func (c *cursorClient) run(ctx context.Context, model, effort, prompt string) (r
 			"userMessage":    map[string]any{"text": prompt, "messageId": newUUID()},
 			"requestContext": struct{}{},
 		}},
-		"modelDetails":   details,
-		"conversationId": newUUID(),
-	}})
+		"modelDetails":             details,
+		"conversationId":           conversationID,
+		"agentSessionId":           conversationID,
+		"harness":                  "pi",
+		"clientSupportsSendToUser": false,
+	}
+	if mcpTools := cursorMCPTools(tools); len(mcpTools) > 0 {
+		runRequest["mcpTools"] = map[string]any{"mcpTools": mcpTools}
+	}
+	payload, err := json.Marshal(map[string]any{"runRequest": runRequest})
 	if err != nil {
+		cancel()
 		return res, err
 	}
 
-	body, err := c.post(ctx, c.agentBase, "agent.v1.AgentService/Run", "application/connect+json", frame(payload))
+	body, requestWriter, err := c.openRun(ctx, payload, conversationID)
 	if err != nil {
+		cancel()
 		return res, err
 	}
-	defer body.Close()
+	pending := &pendingRun{
+		ctx:           ctx,
+		cancel:        cancel,
+		body:          body,
+		writer:        requestWriter,
+		credentialKey: credentialKey,
+		sessionID:     sessionID,
+	}
 
+	res, exec, err := readCursorPhase(body)
+	if err != nil {
+		pending.close()
+		return res, err
+	}
+	if exec == nil {
+		pending.close()
+		return res, nil
+	}
+	call, err := registerPendingRun(pending, exec)
+	if err != nil {
+		pending.close()
+		return res, err
+	}
+	res.ToolCall = call
+	return res, nil
+}
+
+func readCursorPhase(body io.Reader) (runResult, *execServerMessage, error) {
+	var res runResult
 	var text, thinking bytes.Buffer
 	var streamErr error
 	var completed bool
-	var toolRequested string
+	var pendingTool *toolCallStarted
+	var exec *execServerMessage
 
-	err = readFrames(body, func(flags byte, payload []byte) bool {
+	err := readFrames(body, func(flags byte, payload []byte) bool {
 		var f serverFrame
 		if json.Unmarshal(payload, &f) != nil {
 			return true // forward compatibility: skip frames we cannot parse
@@ -199,63 +247,112 @@ func (c *cursorClient) run(ctx context.Context, model, effort, prompt string) (r
 		if flags&connectEndFlag != 0 {
 			return false
 		}
-		update := f.InteractionUpdate
-		if update == nil {
-			return true
-		}
-		switch {
-		case update.TextDelta != nil:
-			text.WriteString(update.TextDelta.Text)
-		case update.ThinkingDelta != nil:
-			thinking.WriteString(update.ThinkingDelta.Text)
-		case update.ToolCallStarted != nil:
-			// Record it and keep reading: the model sometimes narrates around a
-			// tool it never gets, and whatever text it produces is still real.
-			if toolRequested == "" {
-				toolRequested = update.ToolCallStarted.ToolName
-				if toolRequested == "" {
-					toolRequested = "unnamed"
-				}
+		if update := f.InteractionUpdate; update != nil {
+			switch {
+			case update.TextDelta != nil:
+				text.WriteString(update.TextDelta.Text)
+			case update.ThinkingDelta != nil:
+				thinking.WriteString(update.ThinkingDelta.Text)
+			case update.ToolCallStarted != nil:
+				copy := *update.ToolCallStarted
+				pendingTool = &copy
+			case update.TurnEnded != nil:
+				completed = true
+				res.Usage = update.TurnEnded.usage()
+				return false
 			}
-		case update.TurnEnded != nil:
-			completed = true
-			res.Usage = update.TurnEnded.usage()
-			// turnEnded is the terminal signal. Heartbeats continue afterwards
-			// and no end-of-stream frame need ever arrive, so reading past this
-			// point would block until the timeout.
+		}
+		if f.ExecServerMessage != nil && f.ExecServerMessage.MCPArgs != nil {
+			copy := *f.ExecServerMessage
+			if copy.MCPArgs.ToolCallID == "" && pendingTool != nil {
+				copy.MCPArgs.ToolCallID = pendingTool.CallID
+			}
+			exec = &copy
 			return false
 		}
 		return true
 	})
+	res.Text, res.Thinking = text.String(), thinking.String()
 	switch {
 	case streamErr != nil:
-		return res, streamErr
+		return res, nil, streamErr
 	case err != nil:
-		return res, err
+		return res, nil, err
+	case exec != nil:
+		return res, exec, nil
+	case !completed:
+		return res, nil, fmt.Errorf("stream ended after %d characters without closing the turn", text.Len())
+	default:
+		return res, nil, nil
 	}
-
-	res.Text, res.Thinking = text.String(), thinking.String()
-
-	// A turn that never reached turnEnded produced a partial answer. Returning
-	// it as a success would hand the caller a sentence that stops mid-thought
-	// and a token count of zero, and nothing downstream could tell that from a
-	// short reply. Say what happened instead.
-	if !completed {
-		if toolRequested != "" {
-			return res, fmt.Errorf("model %s asked this client to run the tool %q and this gateway does not run tools, so the turn could not finish; %d characters were produced before it stalled",
-				model, toolRequested, text.Len())
-		}
-		return res, fmt.Errorf("stream ended after %d characters without closing the turn", text.Len())
-	}
-	return res, nil
 }
 
 // ---------- transport ----------
 
-// post issues a Connect request and returns the response body for streaming.
-// The caller closes it.
-func (c *cursorClient) post(ctx context.Context, base, method, contentType string, body []byte) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/"+method, bytes.NewReader(body))
+func (c *cursorClient) openRun(ctx context.Context, payload []byte, sessionID string) (io.ReadCloser, *io.PipeWriter, error) {
+	reader, writer := io.Pipe()
+	req, err := c.newRequest(ctx, c.agentBase, "agent.v1.AgentService/Run", "application/connect+json", reader, sessionID)
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, nil, err
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, errWrite := writer.Write(frame(payload))
+		writeDone <- errWrite
+	}()
+	resp, err := c.http.Do(req)
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.CloseWithError(err)
+		return nil, nil, err
+	}
+	if errWrite := <-writeDone; errWrite != nil {
+		resp.Body.Close()
+		_ = reader.Close()
+		_ = writer.CloseWithError(errWrite)
+		return nil, nil, errWrite
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, nil, fmt.Errorf("agent.v1.AgentService/Run: HTTP %d: %s", resp.StatusCode, truncate(string(raw), 300))
+	}
+	go func() {
+		<-ctx.Done()
+		_ = writer.CloseWithError(ctx.Err())
+	}()
+	return resp.Body, writer, nil
+}
+
+// post issues a complete Connect or JSON request. Run uses openRun instead so
+// its request side stays writable while Cursor waits for tool results.
+func (c *cursorClient) post(ctx context.Context, base, method, contentType string, body []byte, sessionID ...string) (io.ReadCloser, error) {
+	var upstreamSession string
+	if len(sessionID) > 0 {
+		upstreamSession = sessionID[0]
+	}
+	req, err := c.newRequest(ctx, base, method, contentType, bytes.NewReader(body), upstreamSession)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s: HTTP %d: %s", method, resp.StatusCode, truncate(string(raw), 300))
+	}
+	return resp.Body, nil
+}
+
+func (c *cursorClient) newRequest(ctx context.Context, base, method, contentType string, body io.Reader, sessionID string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/"+method, body)
 	if err != nil {
 		return nil, err
 	}
@@ -269,20 +366,15 @@ func (c *cursorClient) post(ctx context.Context, base, method, contentType strin
 	h.Set("x-cursor-client-type", "ide")
 	h.Set("x-cursor-client-device-type", "desktop")
 	h.Set("x-ghost-mode", "false")
-	h.Set("x-session-id", newUUID())
+	upstreamSessionID := cleanSessionID(sessionID)
+	if upstreamSessionID == "" {
+		upstreamSessionID = newUUID()
+	}
+	h.Set("x-session-id", upstreamSessionID)
 	// x-cursor-client-commit is deliberately absent: Cursor only sets it for
 	// its own internal users.
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		return nil, fmt.Errorf("%s: HTTP %d: %s", method, resp.StatusCode, truncate(string(raw), 300))
-	}
-	return resp.Body, nil
+	return req, nil
 }
 
 // unary posts a plain JSON request to a Connect unary method.
@@ -369,11 +461,49 @@ type serverFrame struct {
 		TurnEnded     *turnEnded             `json:"turnEnded"`
 		// ToolCallStarted means the server is waiting on this client to run a
 		// tool. This gateway never answers one, so the turn cannot complete.
-		ToolCallStarted *struct {
-			ToolName string `json:"toolName"`
-		} `json:"toolCallStarted"`
+		ToolCallStarted *toolCallStarted `json:"toolCallStarted"`
 	} `json:"interactionUpdate"`
-	Error json.RawMessage `json:"error"`
+	ExecServerMessage *execServerMessage `json:"execServerMessage"`
+	Error             json.RawMessage    `json:"error"`
+}
+
+type execServerMessage struct {
+	ID      uint32   `json:"id"`
+	ExecID  string   `json:"execId"`
+	MCPArgs *mcpArgs `json:"mcpArgs"`
+}
+
+type mcpArgs struct {
+	Name               string         `json:"name"`
+	Args               map[string]any `json:"args"`
+	ToolCallID         string         `json:"toolCallId"`
+	ProviderIdentifier string         `json:"providerIdentifier"`
+	ToolName           string         `json:"toolName"`
+	ServerIdentifier   string         `json:"serverIdentifier"`
+}
+
+type toolCallStarted struct {
+	CallID    string          `json:"callId"`
+	ToolName  string          `json:"toolName"`
+	ToolCall  json.RawMessage `json:"toolCall"`
+	ModelCall string          `json:"modelCallId"`
+}
+
+func (t toolCallStarted) name() string {
+	if name := strings.TrimSpace(t.ToolName); name != "" {
+		return name
+	}
+	if len(t.ToolCall) > 0 {
+		var tool map[string]json.RawMessage
+		if json.Unmarshal(t.ToolCall, &tool) == nil {
+			for key := range tool {
+				if strings.HasSuffix(key, "ToolCall") {
+					return key
+				}
+			}
+		}
+	}
+	return "unnamed"
 }
 
 // turnEnded closes a turn. The counts arrive as strings on the wire.
@@ -396,6 +526,115 @@ func (t turnEnded) usage() tokenUsage {
 }
 
 // ---------- helpers ----------
+
+func clientCallFromExec(exec *execServerMessage) (*clientToolCall, error) {
+	if exec == nil || exec.MCPArgs == nil {
+		return nil, errors.New("Cursor sent an empty tool execution request")
+	}
+	name := strings.TrimSpace(exec.MCPArgs.ToolName)
+	if name == "" {
+		name = strings.TrimPrefix(strings.TrimSpace(exec.MCPArgs.Name), "openai-")
+	}
+	callID := cleanToolCallID(exec.MCPArgs.ToolCallID)
+	if callID == "" {
+		callID = "call_" + strings.ReplaceAll(newUUID(), "-", "")
+	}
+	if name == "" {
+		return nil, errors.New("Cursor requested an unnamed tool")
+	}
+	arguments, err := json.Marshal(exec.MCPArgs.Args)
+	if err != nil {
+		return nil, fmt.Errorf("marshal Cursor tool arguments: %w", err)
+	}
+	return &clientToolCall{ID: callID, Name: name, Arguments: string(arguments)}, nil
+}
+
+func cleanToolCallID(value string) string {
+	value = strings.TrimSpace(value)
+	var b strings.Builder
+	for _, r := range value {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	value = b.String()
+	if len(value) > 120 {
+		sum := sha256.Sum256([]byte(value))
+		value = value[:87] + "_" + hex.EncodeToString(sum[:16])
+	}
+	return value
+}
+
+func cursorMCPTools(tools []chatTool) []map[string]any {
+	out := make([]map[string]any, 0, len(tools))
+	for _, tool := range tools {
+		if tool.Type != "" && tool.Type != "function" {
+			continue
+		}
+		name := strings.TrimSpace(tool.Function.Name)
+		if name == "" {
+			continue
+		}
+		var schema any = map[string]any{"type": "object", "properties": map[string]any{}}
+		if len(tool.Function.Parameters) > 0 && string(tool.Function.Parameters) != "null" {
+			if err := json.Unmarshal(tool.Function.Parameters, &schema); err != nil {
+				continue
+			}
+		}
+		out = append(out, map[string]any{
+			"name":               "openai-" + name,
+			"providerIdentifier": "openai",
+			"toolName":           name,
+			"description":        tool.Function.Description,
+			"inputSchema":        schema,
+		})
+	}
+	return out
+}
+
+func firstSessionID(values ...string) string {
+	for _, value := range values {
+		if cleaned := cleanSessionID(value); cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func cleanSessionID(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 256 {
+		return ""
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	return value
+}
+
+// cursorConversationID converts an opaque downstream session into the UUID
+// shape Cursor uses for conversationId, agentSessionId and x-session-id. UUID
+// callers keep their own identity; every other stable value gets a deterministic
+// provider-scoped UUID rather than a fresh one per turn.
+func cursorConversationID(sessionID string) string {
+	sessionID = cleanSessionID(sessionID)
+	if sessionID == "" {
+		return newUUID()
+	}
+	if raw, err := parseUUID(sessionID); err == nil {
+		return formatUUID(raw)
+	}
+	sum := sha256.Sum256([]byte("cliproxy-cursor-provider:session:v1\x00" + sessionID))
+	var id [16]byte
+	copy(id[:], sum[:16])
+	id[6] = (id[6] & 0x0f) | 0x50
+	id[8] = (id[8] & 0x3f) | 0x80
+	return formatUUID(id[:])
+}
 
 func atoi(s string) int {
 	n, _ := strconv.Atoi(s)

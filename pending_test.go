@@ -1,0 +1,117 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"testing"
+	"time"
+)
+
+func TestResumePendingRunFeedsToolResultBackToCursor(t *testing.T) {
+	clientSide, serverSide := io.Pipe()
+	requestReader, requestSide := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	pending := &pendingRun{
+		ctx:           ctx,
+		cancel:        cancel,
+		body:          clientSide,
+		writer:        requestSide,
+		credentialKey: "credential",
+		sessionID:     "session",
+		toolCallID:    "call-1",
+		exec:          execServerMessage{ID: 7, ExecID: "exec-1", MCPArgs: &mcpArgs{ToolCallID: "call-1"}},
+	}
+
+	requestFrames := make(chan []map[string]any, 1)
+	go func() {
+		var got []map[string]any
+		_ = readFrames(requestReader, func(_ byte, payload []byte) bool {
+			var message map[string]any
+			_ = json.Unmarshal(payload, &message)
+			got = append(got, message)
+			return len(got) < 2
+		})
+		requestFrames <- got
+	}()
+	go func() {
+		ended, _ := json.Marshal(update("turnEnded", map[string]any{
+			"inputTokens": "12", "outputTokens": "3", "cacheReadTokens": "8", "cacheWriteTokens": "1",
+		}))
+		_, _ = serverSide.Write(frame(ended))
+	}()
+
+	res, err := resumePendingRun(pending, toolResult{ToolCallID: "call-1", Content: json.RawMessage(`"tool output"`)})
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if res.Usage.Input != 12 || res.Usage.Output != 3 || res.Usage.CacheRead != 8 || res.Usage.CacheWrite != 1 {
+		t.Errorf("usage = %+v", res.Usage)
+	}
+	frames := <-requestFrames
+	if len(frames) != 2 {
+		t.Fatalf("request frames = %d", len(frames))
+	}
+	clientMessage := frames[0]["execClientMessage"].(map[string]any)
+	if clientMessage["execId"] != "exec-1" {
+		t.Errorf("exec id = %v", clientMessage["execId"])
+	}
+	mcpResult := clientMessage["mcpResult"].(map[string]any)
+	if mcpResult["success"] == nil {
+		t.Errorf("mcp result = %+v", mcpResult)
+	}
+	if frames[1]["execClientControlMessage"] == nil {
+		t.Errorf("missing stream close: %+v", frames[1])
+	}
+}
+
+func TestCloseAllPendingRunsCancelsStreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pending := &pendingRun{ctx: ctx, cancel: cancel, credentialKey: "cred", sessionID: "session", toolCallID: "call"}
+	pendingMu.Lock()
+	pendingRuns[pendingKey("cred", "session", "call")] = pending
+	pendingMu.Unlock()
+
+	closeAllPendingRuns()
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("pending context was not cancelled")
+	}
+	pendingMu.Lock()
+	remaining := len(pendingRuns)
+	pendingMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("pending runs remaining = %d", remaining)
+	}
+}
+
+func TestCompletionJSONCarriesOpenAIToolCall(t *testing.T) {
+	raw := completionJSON("model", "id", runResult{ToolCall: &clientToolCall{
+		ID: "call-1", Name: "bash", Arguments: `{"command":"printf ok"}`,
+	}})
+	var completion struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &completion); err != nil {
+		t.Fatal(err)
+	}
+	if len(completion.Choices) != 1 || completion.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("completion = %s", raw)
+	}
+	call := completion.Choices[0].Message.ToolCalls[0]
+	if call.ID != "call-1" || call.Function.Name != "bash" || call.Function.Arguments != `{"command":"printf ok"}` {
+		t.Errorf("call = %+v", call)
+	}
+}

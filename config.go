@@ -15,7 +15,10 @@ import (
 
 // defaultTimeout bounds one turn. Agent turns are long; this is not a connect
 // timeout.
-const defaultTimeout = 600 * time.Second
+const (
+	defaultTimeout            = 600 * time.Second
+	defaultCredentialPriority = -100
+)
 
 // errNoCredential is returned wherever a credential is required and absent.
 var errNoCredential = errors.New("no Cursor credential: sign in from the management panel, or set access_token")
@@ -25,10 +28,11 @@ var errNoCredential = errors.New("no Cursor credential: sign in from the managem
 type config struct {
 	// AccessToken is an optional credential for headless setups that cannot run
 	// a browser login. Signing in is the normal path and takes precedence.
-	AccessToken  string `yaml:"access_token"`
-	MachineID    string `yaml:"machine_id"`
-	MacMachineID string `yaml:"mac_machine_id"`
-	Timeout      int    `yaml:"timeout_seconds"`
+	AccessToken        string `yaml:"access_token"`
+	MachineID          string `yaml:"machine_id"`
+	MacMachineID       string `yaml:"mac_machine_id"`
+	Timeout            int    `yaml:"timeout_seconds"`
+	CredentialPriority int    `yaml:"credential_priority"`
 	// ModelAliases registers extra ids this account can serve, so a request for
 	// an id another provider also offers can be routed to either. Written as
 	// "alias=cursor-model" pairs, comma separated.
@@ -41,6 +45,17 @@ func (c config) timeout() time.Duration {
 		return defaultTimeout
 	}
 	return time.Duration(c.Timeout) * time.Second
+}
+
+// credentialPriority keeps Cursor below paid first-party provider subscriptions
+// while leaving it eligible as a real fallback. Zero means unset because CPA's
+// default tier is zero; operators who deliberately want that tier can set a
+// positive or negative override instead.
+func (c config) credentialPriority() int {
+	if c.CredentialPriority == 0 {
+		return defaultCredentialPriority
+	}
+	return c.CredentialPriority
 }
 
 // aliases parses the alias config into alias -> cursor model id.

@@ -144,10 +144,20 @@ Counts are **strings**, not numbers. Parse accordingly.
 
 ## Tools
 
-`Run` is bidirectional because the *server* asks the *client* to execute tools —
-`ExecClientMessage` carries `shell_result`, `read_result`, `write_result`, `grep_result`.
-A gateway doing pure inference simply never services those requests, so nothing is ever
-executed locally.
+`Run` is bidirectional because the *server* asks the *client* to execute tools. The run request's
+`mcpTools.mcpTools[]` accepts a client tool name, description, and JSON input schema. Cursor then
+emits both:
+
+- `interactionUpdate.toolCallStarted`, for UI state;
+- `execServerMessage.mcpArgs`, carrying the exact tool name, call id, and decoded arguments.
+
+The client replies on the request side of the same HTTP/2 stream with
+`execClientMessage.mcpResult`, then `execClientControlMessage.streamClose` for that exec id. The
+server resumes inference and eventually emits `turnEnded` with accounting for the entire loop.
+
+The OpenAI bridge uses this to keep execution on the downstream coding client: it returns a normal
+`tool_calls` assistant message, holds the Cursor stream open, consumes the following `role: tool`
+message, and writes that result back as `mcpResult`. Nothing is executed on the gateway host.
 
 ## The account plane
 

@@ -137,7 +137,7 @@ func (l *loopback) serveChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model, id, res, err := runChat(stored, payload.chatRequest, payload.Model)
+	model, id, res, err := runChat(stored, payload.chatRequest, payload.Model, requestSessionID(r))
 	if err != nil {
 		writeLoopbackError(w, http.StatusBadGateway, err.Error())
 		return
@@ -160,6 +160,21 @@ func (l *loopback) serveChat(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// requestSessionID returns the stable downstream conversation identity CPA
+// forwarded to this provider. X-Session-Affinity is the primary handoff; the
+// other names keep the loopback compatible with clients that call it directly.
+func requestSessionID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, name := range []string{"X-Session-Affinity", "X-Session-ID", "Session-Id", "Session_id", "X-Client-Request-Id"} {
+		if value := cleanSessionID(r.Header.Get(name)); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func (l *loopback) serveModels(w http.ResponseWriter, r *http.Request) {

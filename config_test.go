@@ -46,6 +46,9 @@ timeout_seconds: 900
 	if got.timeout().Seconds() != 900 {
 		t.Errorf("timeout = %v; want 900s", got.timeout())
 	}
+	if got.credentialPriority() != defaultCredentialPriority {
+		t.Errorf("credential priority = %d; want fallback tier %d", got.credentialPriority(), defaultCredentialPriority)
+	}
 }
 
 // A reconfigure the plugin cannot read must say so rather than quietly leaving
@@ -77,6 +80,12 @@ func TestTimeoutDefault(t *testing.T) {
 	}
 	if got := (config{Timeout: 30}).timeout().Seconds(); got != 30 {
 		t.Errorf("timeout = %v; want 30", got)
+	}
+	if got := (config{}).credentialPriority(); got != defaultCredentialPriority {
+		t.Errorf("unset credential priority = %d; want %d", got, defaultCredentialPriority)
+	}
+	if got := (config{CredentialPriority: -250}).credentialPriority(); got != -250 {
+		t.Errorf("credential priority override = %d; want -250", got)
 	}
 }
 

@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
@@ -12,7 +15,11 @@ import (
 
 // modelDiscoveryTimeout bounds a model catalog read. It is short: the host
 // blocks on this while starting up.
-const modelDiscoveryTimeout = 30 * time.Second
+const (
+	modelDiscoveryTimeout = 30 * time.Second
+	metadataCatalogURL    = "https://models.dev/api.json"
+	metadataCacheTTL      = 24 * time.Hour
+)
 
 // configuredModels publishes the catalog reachable with a configured token, and
 // nothing at all when there is no such token. Accounts that signed in are
@@ -56,10 +63,10 @@ func catalogFor(stored storedAuth) []pluginapi.ModelInfo {
 	if err != nil {
 		return []pluginapi.ModelInfo{}
 	}
-	return canonicalCatalog(available)
+	return canonicalCatalog(available, loadModelMetadata(ctx))
 }
 
-func canonicalCatalog(available []cursorModel) []pluginapi.ModelInfo {
+func canonicalCatalog(available []cursorModel, metadata modelMetadataCatalog) []pluginapi.ModelInfo {
 	byID := make(map[string]cursorModel, len(available))
 	families := make(map[string][]cursorModel)
 	for _, m := range available {
@@ -118,7 +125,7 @@ func canonicalCatalog(available []cursorModel) []pluginapi.ModelInfo {
 		} else if len(variants) > 0 {
 			name = canonicalDisplayName(variants[0], id)
 		}
-		info := modelInfo(id, name)
+		info := modelInfo(id, name, metadata[id])
 		levels := reasoningLevels(variants)
 		if len(levels) == 0 && nativeOK {
 			family, _, variant := canonicalModelID(native.ModelID)
@@ -146,18 +153,185 @@ func canonicalDisplayName(m cursorModel, id string) string {
 	return name
 }
 
-func modelInfo(id, name string) pluginapi.ModelInfo {
+type modelMetadata struct {
+	Context int64
+	Output  int64
+}
+
+type modelMetadataCatalog map[string]modelMetadata
+
+func modelInfo(id, name string, metadata modelMetadata) pluginapi.ModelInfo {
 	return pluginapi.ModelInfo{
 		ID:                         id,
 		Object:                     "model",
 		OwnedBy:                    pluginID,
 		DisplayName:                name,
 		SupportedGenerationMethods: []string{"chat"},
-		// The backend's model descriptor carries no context window or output
-		// cap, so these stay at zero rather than being guessed; the host reads
-		// zero as unspecified.
-		UserDefined: true,
+		ContextLength:              metadata.Context,
+		MaxCompletionTokens:        metadata.Output,
+		UserDefined:                true,
 	}
+}
+
+var metadataCache struct {
+	sync.RWMutex
+	catalog   modelMetadataCatalog
+	fetchedAt time.Time
+}
+
+// loadModelMetadata enriches Cursor's availability catalog from model-owner
+// metadata. The Cursor endpoint decides what this account can run; models.dev
+// supplies only capabilities. A failed refresh reuses the last verified catalog.
+// An unknown or ambiguous model stays available with unspecified limits.
+func loadModelMetadata(ctx context.Context) modelMetadataCatalog {
+	metadataCache.RLock()
+	cached, fetchedAt := metadataCache.catalog, metadataCache.fetchedAt
+	metadataCache.RUnlock()
+	if len(cached) > 0 && time.Since(fetchedAt) < metadataCacheTTL {
+		return cached
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataCatalogURL, nil)
+	if err != nil {
+		return cached
+	}
+	req.Header.Set("User-Agent", "cliproxy-cursor-provider/"+version)
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return cached
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return cached
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return cached
+	}
+	catalog := parseModelMetadata(raw)
+	if len(catalog) == 0 {
+		return cached
+	}
+	metadataCache.Lock()
+	metadataCache.catalog, metadataCache.fetchedAt = catalog, time.Now()
+	metadataCache.Unlock()
+	return catalog
+}
+
+func parseModelMetadata(raw []byte) modelMetadataCatalog {
+	var providers map[string]struct {
+		Models map[string]struct {
+			ID    string `json:"id"`
+			Limit struct {
+				Context int64 `json:"context"`
+				Output  int64 `json:"output"`
+			} `json:"limit"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(raw, &providers) != nil {
+		return nil
+	}
+	out := modelMetadataCatalog{}
+	for _, id := range ownerCatalogCandidates(providers) {
+		provider := providers[id.Provider]
+		for _, candidate := range id.ModelIDs {
+			model, ok := provider.Models[candidate]
+			if !ok {
+				continue
+			}
+			metadata := modelMetadata{Context: model.Limit.Context, Output: model.Limit.Output}
+			if metadata.Context <= 0 {
+				continue
+			}
+			if existing, exists := out[id.CanonicalID]; exists && existing != metadata {
+				delete(out, id.CanonicalID) // ambiguity fails closed
+				break
+			}
+			out[id.CanonicalID] = metadata
+			break
+		}
+	}
+	return out
+}
+
+type ownerCatalogCandidate struct {
+	CanonicalID string
+	Provider    string
+	ModelIDs    []string
+}
+
+func ownerCatalogCandidates(providers map[string]struct {
+	Models map[string]struct {
+		ID    string `json:"id"`
+		Limit struct {
+			Context int64 `json:"context"`
+			Output  int64 `json:"output"`
+		} `json:"limit"`
+	} `json:"models"`
+}) []ownerCatalogCandidate {
+	var out []ownerCatalogCandidate
+	addProvider := func(provider string, rewrite func(string) []string) {
+		for modelID := range providers[provider].Models {
+			canonical := canonicalOwnerModelID(provider, modelID)
+			if canonical == "" {
+				continue
+			}
+			out = append(out, ownerCatalogCandidate{CanonicalID: canonical, Provider: provider, ModelIDs: rewrite(modelID)})
+		}
+	}
+	identity := func(id string) []string { return []string{id} }
+	addProvider("openai", identity)
+	addProvider("anthropic", func(id string) []string {
+		canonical := strings.TrimPrefix(id, "claude-")
+		return []string{id, canonical}
+	})
+	addProvider("google", identity)
+	addProvider("xai", identity)
+	addProvider("zai", identity)
+	addProvider("deepseek", identity)
+	addProvider("moonshotai", identity)
+	return out
+}
+
+func canonicalOwnerModelID(provider, id string) string {
+	switch provider {
+	case "anthropic":
+		if !strings.HasPrefix(id, "claude-") {
+			return ""
+		}
+		switch id {
+		case "claude-opus-5", "claude-fable-5", "claude-sonnet-5":
+			return strings.TrimPrefix(id, "claude-")
+		default:
+			return id
+		}
+	case "google":
+		if strings.HasPrefix(id, "gemini-") {
+			return id
+		}
+	case "xai":
+		if strings.HasPrefix(id, "grok-") {
+			return id
+		}
+	case "openai":
+		if strings.HasPrefix(id, "gpt-") || id == "codex-auto-review" {
+			return id
+		}
+	case "zai":
+		if strings.HasPrefix(id, "glm-") {
+			return id
+		}
+	case "deepseek":
+		if strings.HasPrefix(id, "deepseek-") {
+			return id
+		}
+	case "moonshotai":
+		if strings.HasPrefix(id, "kimi-") {
+			return id
+		}
+	}
+	return ""
 }
 
 func displayName(m cursorModel) string {

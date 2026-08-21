@@ -1,4 +1,4 @@
-module github.com/Cotal-AI/cliproxy-cursor-provider
+module github.com/davidfarah2003/cliproxy-cursor-provider
 
 go 1.26.0
 

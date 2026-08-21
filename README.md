@@ -22,7 +22,7 @@ from the plugin's own process. The wire contract is written up in [docs/protocol
 ## Install
 
 Download the artifact for your platform from
-[Releases](https://github.com/Cotal-AI/cliproxy-cursor-provider/releases) and place it in the
+[Releases](https://github.com/davidfarah2003/cliproxy-cursor-provider/releases) and place it in the
 plugin directory. The plugin ID is the filename without its extension, so keep the name.
 
 ```
@@ -86,8 +86,10 @@ canonical family automatically: `claude-opus-5-thinking-high` joins `opus-5`,
 `gemini-3.7-flash-medium` joins `gemini-3.7-flash`, and `cursor-grok-4.6-xhigh` joins `grok-4.6`.
 
 A request for `opus-5` can therefore be served by a Claude credential or by Cursor. The
-request's `reasoning_effort` selects Cursor's concrete variant. If one credential is exhausted,
-the gateway can move to the other without a client-visible model change.
+request's `reasoning_effort` selects Cursor's concrete variant. Cursor auth records default to CPA
+priority `-100`, so normal first-party subscriptions are selected first and Cursor is used only when
+the higher priority tier is unavailable or cooling. The gateway can then fall back without a
+client-visible model change.
 
 `model_aliases` remains available for exceptional renames that cannot be derived from the catalog:
 
@@ -107,6 +109,7 @@ client-visible id.
 | `machine_id` | *(empty)* | `telemetry.machineId`; feeds the request checksum. |
 | `mac_machine_id` | *(empty)* | `telemetry.macMachineId`. |
 | `timeout_seconds` | `600` | Per-request timeout. |
+| `credential_priority` | `-100` | CPA priority tier; keeps Cursor behind first-party subscriptions while preserving fallback. |
 | `model_aliases` | *(none)* | Exceptional `alias=cursor-model` pairs; normal effort aliases are automatic. |
 
 The host delivers this block to the plugin as YAML, not as JSON. A plugin that reads it as a
@@ -115,16 +118,31 @@ JSON object silently runs with no credential: it registers no models and refuses
 
 ## Models
 
-Each signed-in account contributes its own catalog, fetched from the backend's own
-`GetUsableModels` (204 models on a current Ultra plan). If a credential is absent or the backend
-refuses, **that account registers no models at all** rather than advertising names the gateway
-would then fail to serve.
+Each signed-in account contributes its own availability catalog, fetched from the backend's own
+`GetUsableModels` (204 raw variants on a current Ultra plan). If a credential is absent or the
+backend refuses, **that account registers no models at all** rather than advertising names the
+gateway would then fail to serve.
+
+Capabilities are resolved separately from the original model owner's catalog through
+[models.dev](https://models.dev): OpenAI for GPT, Anthropic for Claude, Google for Gemini, xAI for
+Grok, and the corresponding owners for GLM, DeepSeek, and Kimi. Successful metadata is cached for
+24 hours and retained across a temporary catalog outage. Matching is owner-scoped and exact; a new
+or ambiguous model remains available with its limits unspecified rather than inheriting a generic
+context window.
 
 Cursor enumerates each reasoning effort and speed combination as its own model id. The plugin does
 not publish those combinations separately. It publishes one canonical family id with the supported
 reasoning levels and maps each request onto the matching Cursor variant. For example, the Cursor
 entries `gemini-3.7-flash-low`, `-medium`, and `-high` appear to clients as one
 `gemini-3.7-flash` model.
+
+## Automatic discovery
+
+No client-side model list has to be maintained. Adding a model to Cursor makes its canonical family
+eligible on the next catalog refresh. Once the original model owner's catalog exposes an exact
+metadata record, context/output limits, modalities, and reasoning capabilities appear automatically.
+Until then the plugin publishes no invented limits. This is deliberate: an unknown limit is safer
+than a plausible but wrong `272K` fallback.
 
 ## Token accounting
 
@@ -165,18 +183,31 @@ cached and reasoning token counts, and in this plugin's own quota page. And the 
 any client protocol the gateway speaks, not only chat-completions, because the translation happens
 upstream of this plugin: `/v1/messages` and the rest reach Cursor models unchanged.
 
+The auth record also forwards the client's stable session-affinity header to the loopback. The
+plugin maps it deterministically onto Cursor's `conversationId`, `agentSessionId`, and
+`x-session-id`, so turns in one downstream session stay in one Cursor cache namespace instead of
+minting a fresh identity for every request.
+
+## Tool calling
+
+OpenAI function tools are published to Cursor as MCP definitions. When Cursor asks for one, the
+plugin returns a normal OpenAI `tool_calls` completion and keeps Cursor's bidirectional stream open.
+The client executes the tool, sends the following `role: tool` message, and the plugin feeds that
+result back into the same Cursor turn. Cursor then finishes the answer and emits the authoritative
+`turnEnded` usage record. Nothing is executed on the machine serving the gateway; execution stays
+with the downstream coding client.
+
 ## Limitations
 
-- **Streaming is replayed, not live.** The backend streams token by token, but a turn is
-  assembled before it is rendered, so a `stream: true` request runs to completion and is then
-  re-emitted as SSE. The response is correct; the timing is not incremental.
-- **No tool calling.** OpenAI-style `tools` / `tool_choice` are not forwarded. The backend runs its
-  own agent loop and asks the *client* to execute tools; this plugin never answers those requests,
-  so nothing is executed on the machine serving the gateway. A model that asks for a tool anyway
-  can never finish its turn, so the request fails loudly naming the tool it wanted, rather than
-  returning the half sentence it managed before it stopped.
-- **Conversations are flattened.** A `messages` array is collapsed into a single prompt rather than
-  replayed as a multi-turn exchange.
+- **Streaming is replayed, not live.** The backend streams token by token, but each assistant phase
+  is assembled before it is rendered. Tool calls return promptly, but text/reasoning deltas are
+  replayed after that phase completes rather than forwarded token by token.
+- **Tool continuations are in-memory.** The live Cursor stream is held between the assistant's
+  `tool_calls` response and the following tool result. Restarting or reloading the plugin during
+  that interval aborts the pending turn, and the client must retry it.
+- **Conversations are flattened.** Completed prior messages are collapsed into a single prompt
+  rather than encoded into Cursor's private conversation-state blob format. The active tool loop,
+  however, stays on one live Cursor turn.
 - **Configured tokens do not refresh.** A token supplied through `access_token` expires after
   about 60 days. Signing in from the panel yields a refresh token and is renewed automatically.
 

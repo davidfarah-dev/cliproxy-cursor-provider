@@ -20,7 +20,7 @@ func TestCanonicalCatalogFoldsReasoningVariants(t *testing.T) {
 		{ModelID: "cursor-grok-4.6-xhigh", DisplayName: "Grok 4.6 Xhigh"},
 	}
 
-	catalog := canonicalCatalog(available)
+	catalog := canonicalCatalog(available, nil)
 	byID := map[string][]string{}
 	for _, model := range catalog {
 		if model.Thinking != nil {
@@ -50,6 +50,36 @@ func TestCanonicalCatalogFoldsReasoningVariants(t *testing.T) {
 	}
 	if _, ok := byID["composer-2.5"]; !ok {
 		t.Fatal("catalog dropped a native model without reasoning suffixes")
+	}
+}
+
+func TestModelMetadataUsesOwnerCatalogAndLeavesUnknownUnspecified(t *testing.T) {
+	raw := []byte(`{
+		"anthropic":{"models":{"claude-opus-5":{"id":"claude-opus-5","limit":{"context":1000000,"output":128000}}}},
+		"google":{"models":{"gemini-3.7-flash":{"id":"gemini-3.7-flash","limit":{"context":1048576,"output":65536}}}},
+		"xai":{"models":{"grok-4.6":{"id":"grok-4.6","limit":{"context":500000,"output":500000}}}}
+	}`)
+	metadata := parseModelMetadata(raw)
+	for _, tc := range []struct {
+		id        string
+		context   int64
+		maxTokens int64
+	}{
+		{"opus-5", 1_000_000, 128_000},
+		{"gemini-3.7-flash", 1_048_576, 65_536},
+		{"grok-4.6", 500_000, 500_000},
+	} {
+		info := modelInfo(tc.id, tc.id, metadata[tc.id])
+		if info.ContextLength != tc.context || info.MaxCompletionTokens != tc.maxTokens {
+			t.Errorf("%s limits = %d/%d; want %d/%d", tc.id, info.ContextLength, info.MaxCompletionTokens, tc.context, tc.maxTokens)
+		}
+		if info.ContextLength == 272_000 {
+			t.Errorf("%s retained CPA's generic 272K fallback", tc.id)
+		}
+	}
+	unknown := modelInfo("future-model", "future-model", metadata["future-model"])
+	if unknown.ContextLength != 0 || unknown.MaxCompletionTokens != 0 {
+		t.Errorf("unknown model limits = %d/%d; want unspecified", unknown.ContextLength, unknown.MaxCompletionTokens)
 	}
 }
 

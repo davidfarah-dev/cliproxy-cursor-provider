@@ -52,6 +52,7 @@ import "C"
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -63,9 +64,9 @@ const (
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.3.0"
-	author   = "Cotal-AI"
-	repoURL  = "https://github.com/Cotal-AI/cliproxy-cursor-provider"
+	version  = "0.3.1"
+	author   = "David Farah"
+	repoURL  = "https://github.com/davidfarah2003/cliproxy-cursor-provider"
 
 	// logoDataURI is inlined so the management panel can render the plugin icon
 	// without reaching out to a third-party host.
@@ -142,7 +143,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() {}
+func cliproxyPluginShutdown() { closeAllPendingRuns() }
 
 // writeResponse hands the host a copy it owns; it frees it through
 // cliproxyPluginFree.
@@ -224,6 +225,7 @@ func registration() map[string]any {
 				{Name: "machine_id", Type: pluginapi.ConfigFieldTypeString, Description: "Optional device id paired with access_token. Signing in mints one automatically."},
 				{Name: "mac_machine_id", Type: pluginapi.ConfigFieldTypeString, Description: "Optional second device id paired with access_token."},
 				{Name: "timeout_seconds", Type: pluginapi.ConfigFieldTypeInteger, Description: "Per-request timeout in seconds. Defaults to 600."},
+				{Name: "credential_priority", Type: pluginapi.ConfigFieldTypeInteger, Description: "CPA routing priority. Defaults to -100 so Cursor is a fallback behind first-party subscriptions."},
 				{Name: "model_aliases", Type: pluginapi.ConfigFieldTypeString, Description: "Optional alias=cursor-model pairs, comma separated. Registers each alias as a model this account can serve, so it joins the same routing pool as another provider offering that id."},
 			},
 		},
@@ -391,8 +393,10 @@ func authData(stored storedAuth) (pluginapi.AuthData, error) {
 		// usage. api_key names this account on that endpoint, so a request
 		// arriving there is served with the credential the scheduler picked.
 		Attributes: map[string]string{
-			"base_url": endpoint.baseURL(),
-			"api_key":  endpoint.keyFor(stored.AuthID),
+			"base_url":                  endpoint.baseURL(),
+			"api_key":                   endpoint.keyFor(stored.AuthID),
+			"priority":                  strconv.Itoa(snapshot().credentialPriority()),
+			"header:X-Session-Affinity": "$X-Session-Affinity",
 		},
 	}, nil
 }
