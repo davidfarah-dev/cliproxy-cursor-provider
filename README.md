@@ -196,6 +196,8 @@ minting a fresh identity for every request.
 
 OpenAI function tools are published to Cursor as MCP definitions. When Cursor asks for one, the
 plugin returns a normal OpenAI `tool_calls` completion and keeps Cursor's bidirectional stream open.
+Pending executions are isolated by credential, downstream session, and tool-call id, so parallel
+sessions and multiple outstanding calls cannot consume one another's results.
 The client executes the tool, sends the following `role: tool` message, and the plugin feeds that
 result back into the same Cursor turn. Cursor then finishes the answer and emits the authoritative
 `turnEnded` usage record. Nothing is executed on the machine serving the gateway; execution stays

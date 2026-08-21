@@ -65,6 +65,81 @@ func TestResumePendingRunFeedsToolResultBackToCursor(t *testing.T) {
 	}
 }
 
+func TestPendingRunsAreIsolatedByCredentialAndSession(t *testing.T) {
+	closeAllPendingRuns()
+	t.Cleanup(closeAllPendingRuns)
+
+	makePending := func(credential, session string) *pendingRun {
+		ctx, cancel := context.WithCancel(context.Background())
+		return &pendingRun{ctx: ctx, cancel: cancel, credentialKey: credential, sessionID: session}
+	}
+	first := makePending("credential-a", "session-a")
+	second := makePending("credential-a", "session-b")
+	third := makePending("credential-b", "session-a")
+	for pending, exec := range map[*pendingRun]*execServerMessage{
+		first:  {ID: 1, MCPArgs: &mcpArgs{ToolCallID: "same-call", ToolName: "bash"}},
+		second: {ID: 2, MCPArgs: &mcpArgs{ToolCallID: "same-call", ToolName: "bash"}},
+		third:  {ID: 3, MCPArgs: &mcpArgs{ToolCallID: "same-call", ToolName: "bash"}},
+	} {
+		if _, err := registerPendingRun(pending, exec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := takePendingRun("credential-a", "session-b", "same-call"); got != second {
+		t.Fatalf("session-b returned %p; want %p", got, second)
+	}
+	if got := takePendingRun("credential-b", "session-a", "same-call"); got != third {
+		t.Fatalf("credential-b returned %p; want %p", got, third)
+	}
+	if got := takePendingRun("credential-a", "session-a", "same-call"); got != first {
+		t.Fatalf("session-a returned %p; want %p", got, first)
+	}
+}
+
+func TestPendingRunsInSameSessionUseToolCallID(t *testing.T) {
+	closeAllPendingRuns()
+	t.Cleanup(closeAllPendingRuns)
+	makePending := func() *pendingRun {
+		ctx, cancel := context.WithCancel(context.Background())
+		return &pendingRun{ctx: ctx, cancel: cancel, credentialKey: "credential", sessionID: "session"}
+	}
+	first, second := makePending(), makePending()
+	if _, err := registerPendingRun(first, &execServerMessage{ID: 1, MCPArgs: &mcpArgs{ToolCallID: "call-a", ToolName: "bash"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registerPendingRun(second, &execServerMessage{ID: 2, MCPArgs: &mcpArgs{ToolCallID: "call-b", ToolName: "bash"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := takePendingRun("credential", "session", "call-a"); got != first {
+		t.Fatalf("call-a was displaced: got %p want %p", got, first)
+	}
+	if got := takePendingRun("credential", "session", "call-b"); got != second {
+		t.Fatalf("call-b = %p want %p", got, second)
+	}
+}
+
+func TestPendingRunsWithoutSessionUseToolCallID(t *testing.T) {
+	closeAllPendingRuns()
+	t.Cleanup(closeAllPendingRuns)
+	makePending := func() *pendingRun {
+		ctx, cancel := context.WithCancel(context.Background())
+		return &pendingRun{ctx: ctx, cancel: cancel, credentialKey: "credential", sessionID: ""}
+	}
+	first, second := makePending(), makePending()
+	if _, err := registerPendingRun(first, &execServerMessage{ID: 1, MCPArgs: &mcpArgs{ToolCallID: "call-a", ToolName: "bash"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registerPendingRun(second, &execServerMessage{ID: 2, MCPArgs: &mcpArgs{ToolCallID: "call-b", ToolName: "bash"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := takePendingRun("credential", "", "call-a"); got != first {
+		t.Fatalf("call-a was displaced: got %p want %p", got, first)
+	}
+	if got := takePendingRun("credential", "", "call-b"); got != second {
+		t.Fatalf("call-b = %p want %p", got, second)
+	}
+}
+
 func TestCloseAllPendingRunsCancelsStreams(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pending := &pendingRun{ctx: ctx, cancel: cancel, credentialKey: "cred", sessionID: "session", toolCallID: "call"}

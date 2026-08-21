@@ -64,21 +64,13 @@ func registerPendingRun(pending *pendingRun, exec *execServerMessage) (*clientTo
 
 	pendingMu.Lock()
 	old := pendingRuns[key]
-	var stale []*pendingRun
-	for existingKey, existing := range pendingRuns {
-		if existing == pending || existing.credentialKey != pending.credentialKey || existing.sessionID != pending.sessionID {
-			continue
-		}
-		delete(pendingRuns, existingKey)
-		stale = append(stale, existing)
-	}
 	pendingRuns[key] = pending
 	pendingMu.Unlock()
+	// Only an exact credential/session/tool-call collision is stale. Evicting
+	// every call in a session breaks parallel tools and all sessionless clients,
+	// whose independent calls intentionally share the empty session bucket.
 	if old != nil && old != pending {
-		stale = append(stale, old)
-	}
-	for _, existing := range stale {
-		existing.close()
+		old.close()
 	}
 	go func() {
 		<-pending.ctx.Done()
