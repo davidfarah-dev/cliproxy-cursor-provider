@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -22,7 +21,18 @@ type chatRequest struct {
 type chatMessage struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
+	Name       string          `json:"name"`
 	ToolCallID string          `json:"tool_call_id"`
+	ToolCalls  []chatToolCall  `json:"tool_calls"`
+}
+
+type chatToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }
 
 type chatTool struct {
@@ -50,17 +60,22 @@ func runChat(stored storedAuth, chat chatRequest, requestedModel, sessionID stri
 	ctx, cancel := requestContext(snapshot().timeout())
 	credentialKey := storedCredentialKey(stored)
 	if result, ok := lastToolResult(chat.Messages); ok {
-		pending := takePendingRun(credentialKey, sessionID, result.ToolCallID)
-		if pending == nil {
-			cancel()
-			return "", "", runResult{}, fmt.Errorf("no pending Cursor turn for tool result %q", result.ToolCallID)
+		if pending := takePendingRun(credentialKey, sessionID, result.ToolCallID); pending != nil {
+			res, err := resumePendingRun(pending, result)
+			if err != nil {
+				cancel()
+				return "", "", runResult{}, err
+			}
+			return requested, "chatcmpl-" + newUUID(), res, nil
 		}
-		res, err := resumePendingRun(pending, result)
-		if err != nil {
-			cancel()
-			return "", "", runResult{}, err
-		}
-		return requested, "chatcmpl-" + newUUID(), res, nil
+		// Another provider may have produced this tool call before CPA fell
+		// back to Cursor, or the plugin may have restarted while the client
+		// was executing it. Reconstruct the completed exchange as a fresh
+		// Cursor prompt rather than rejecting a valid cross-provider turn.
+		chat.Messages = append(chat.Messages, chatMessage{
+			Role:    "system",
+			Content: json.RawMessage(`"The preceding tool call has already completed. Continue from its result; do not repeat that completed call unless the result explicitly requires a retry."`),
+		})
 	}
 
 	prompt := flattenMessages(chat.Messages)
@@ -115,21 +130,65 @@ func flattenMessages(messages []chatMessage) string {
 	var b strings.Builder
 	for _, m := range messages {
 		text := contentText(m.Content)
-		if text == "" {
-			continue
-		}
 		switch m.Role {
 		case "system":
-			b.WriteString(text)
+			if text == "" {
+				continue
+			}
+			if b.Len() == 0 {
+				b.WriteString(text)
+			} else {
+				b.WriteString("\n\nSystem: ")
+				b.WriteString(text)
+			}
 		case "user":
+			if text == "" {
+				continue
+			}
 			b.WriteString("\n\nUser: ")
 			b.WriteString(text)
 		case "assistant":
-			b.WriteString("\n\nAssistant: ")
-			b.WriteString(text)
+			if text != "" {
+				b.WriteString("\n\nAssistant: ")
+				b.WriteString(text)
+			}
+			for _, call := range m.ToolCalls {
+				name := strings.TrimSpace(call.Function.Name)
+				if name == "" {
+					name = "unnamed"
+				}
+				b.WriteString("\n\nAssistant requested tool ")
+				b.WriteString(name)
+				if id := strings.TrimSpace(call.ID); id != "" {
+					b.WriteString(" (call ")
+					b.WriteString(id)
+					b.WriteByte(')')
+				}
+				if arguments := strings.TrimSpace(call.Function.Arguments); arguments != "" {
+					b.WriteString(" with arguments: ")
+					b.WriteString(arguments)
+				}
+			}
 		case "tool":
-			continue
+			if text == "" {
+				text = "(tool returned no text)"
+			}
+			b.WriteString("\n\nTool result")
+			if name := strings.TrimSpace(m.Name); name != "" {
+				b.WriteString(" from ")
+				b.WriteString(name)
+			}
+			if id := strings.TrimSpace(m.ToolCallID); id != "" {
+				b.WriteString(" (call ")
+				b.WriteString(id)
+				b.WriteByte(')')
+			}
+			b.WriteString(": ")
+			b.WriteString(text)
 		default:
+			if text == "" {
+				continue
+			}
 			b.WriteString("\n\n")
 			b.WriteString(text)
 		}

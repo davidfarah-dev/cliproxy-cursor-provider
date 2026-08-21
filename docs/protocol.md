@@ -159,6 +159,12 @@ The OpenAI bridge uses this to keep execution on the downstream coding client: i
 `tool_calls` assistant message, holds the Cursor stream open, consumes the following `role: tool`
 message, and writes that result back as `mcpResult`. Nothing is executed on the gateway host.
 
+A `role: tool` message can arrive without a matching live Cursor stream when another CPA provider
+created the tool call before fallback, or when the plugin restarted during execution. In that case
+the bridge renders the assistant call, JSON arguments, and tool result into a fresh labelled prompt
+and explicitly tells Cursor to continue from the completed result rather than repeat the call. This
+loses the private intermediate state but avoids rejecting an otherwise valid cross-provider turn.
+
 ## The account plane
 
 A second host, `https://api2.cursor.sh`, serves everything that is not inference. The chat RPCs

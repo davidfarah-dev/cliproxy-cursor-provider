@@ -202,9 +202,11 @@ with the downstream coding client.
 - **Streaming is replayed, not live.** The backend streams token by token, but each assistant phase
   is assembled before it is rendered. Tool calls return promptly, but text/reasoning deltas are
   replayed after that phase completes rather than forwarded token by token.
-- **Tool continuations are in-memory.** The live Cursor stream is held between the assistant's
-  `tool_calls` response and the following tool result. Restarting or reloading the plugin during
-  that interval aborts the pending turn, and the client must retry it.
+- **Native tool continuations are in-memory.** The live Cursor stream is held between Cursor's
+  `tool_calls` response and the following tool result. When that stream is unavailable — after a
+  restart, or because another CPA provider produced the tool call before falling back to Cursor —
+  the plugin reconstructs the completed exchange as a fresh prompt. That preserves correctness and
+  fallback reliability, but it cannot preserve Cursor's private intermediate reasoning state.
 - **Conversations are flattened.** Completed prior messages are collapsed into a single prompt
   rather than encoded into Cursor's private conversation-state blob format. The active tool loop,
   however, stays on one live Cursor turn.
