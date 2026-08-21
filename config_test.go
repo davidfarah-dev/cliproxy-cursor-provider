@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -114,6 +116,31 @@ func TestConfigAliases(t *testing.T) {
 	}
 }
 
+func TestRequestContextForTurnCancelsUntilDetached(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, cancel, _ := requestContextForTurn(parent, time.Minute)
+	cancelParent()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("downstream cancellation did not reach Cursor turn")
+	}
+	cancel()
+}
+
+func TestRequestContextForTurnSurvivesAfterDetach(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, cancel, detach := requestContextForTurn(parent, time.Minute)
+	detach()
+	cancelParent()
+	select {
+	case <-ctx.Done():
+		t.Fatal("detached tool continuation was cancelled with the first HTTP request")
+	case <-time.After(25 * time.Millisecond):
+	}
+	cancel()
+}
+
 func TestClientForReusesExactCredentialAndReplacesChangedInputs(t *testing.T) {
 	clearCursorClients()
 	t.Cleanup(clearCursorClients)
@@ -143,6 +170,42 @@ func TestClientForReusesExactCredentialAndReplacesChangedInputs(t *testing.T) {
 	mu.Unlock()
 	if changed := clientFor(stored); changed == first || changed.http.Timeout != 31*time.Second {
 		t.Fatalf("timeout change did not replace client: same=%t timeout=%v", changed == first, changed.http.Timeout)
+	}
+}
+
+func TestConfiguredCredentialRotationReplacesRememberedValue(t *testing.T) {
+	clearKnownCredentials()
+	t.Cleanup(clearKnownCredentials)
+	t.Cleanup(func() {
+		mu.Lock()
+		current = config{}
+		mu.Unlock()
+	})
+
+	if err := applyConfig(reconfigureBody("access_token: token-a\nmachine_id: machine-a\nmac_machine_id: mac-a\n")); err != nil {
+		t.Fatal(err)
+	}
+	rememberCredential(storedAuth{AccessToken: "token-a", MachineID: "machine-a", MacMachineID: "mac-a"})
+	if err := applyConfig(reconfigureBody("access_token: token-b\nmachine_id: machine-b\nmac_machine_id: mac-b\n")); err != nil {
+		t.Fatal(err)
+	}
+	got := knownCredentials()[configuredAuthID]
+	if got.AccessToken != "token-b" || got.MachineID != "machine-b" || got.MacMachineID != "mac-b" {
+		t.Fatalf("configured rotation retained stale credential: %+v", got)
+	}
+
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, endpoint.baseURL()+"/models", nil)
+	req.Header.Set("Authorization", "Bearer "+endpoint.keyFor(configuredAuthID))
+	selected, err := endpoint.credentialFor(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if selected.AccessToken != "token-b" || selected.MachineID != "machine-b" {
+		t.Fatalf("loopback selected stale configured credential: %+v", selected)
 	}
 }
 

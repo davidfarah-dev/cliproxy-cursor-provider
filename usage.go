@@ -117,17 +117,35 @@ func rememberCredential(stored storedAuth) {
 	seenMu.Unlock()
 }
 
+func replaceConfiguredCredential(configured storedAuth, ok bool) {
+	seenMu.Lock()
+	if ok && configured.AccessToken != "" {
+		seenAuth[configuredAuthID] = configured
+	} else {
+		delete(seenAuth, configuredAuthID)
+	}
+	seenMu.Unlock()
+}
+
+func clearKnownCredentials() {
+	seenMu.Lock()
+	seenAuth = map[string]storedAuth{}
+	seenMu.Unlock()
+}
+
 func knownCredentials() map[string]storedAuth {
 	seenMu.RLock()
-	defer seenMu.RUnlock()
 	out := make(map[string]storedAuth, len(seenAuth))
 	for k, v := range seenAuth {
 		out[k] = v
 	}
+	seenMu.RUnlock()
+	// The active configuration is authoritative for the stable configured key.
+	// Never let a remembered pre-rotation token override it.
 	if configured, ok := snapshot().credential(); ok {
-		if _, exists := out["configured"]; !exists {
-			out["configured"] = configured
-		}
+		out[configuredAuthID] = configured
+	} else {
+		delete(out, configuredAuthID)
 	}
 	return out
 }

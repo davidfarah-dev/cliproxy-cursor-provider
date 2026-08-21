@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -25,20 +26,47 @@ import (
 // and points base_url at it. The wire work below is unchanged; it is reached
 // over 127.0.0.1 rather than over the ABI, and the gateway does the accounting.
 type loopback struct {
-	addr   string
-	secret string
+	addr     string
+	secret   string
+	server   *http.Server
+	listener net.Listener
+	done     chan struct{}
+
+	shutdownOnce sync.Once
+	shutdownErr  error
 }
 
 var (
-	loopbackOnce sync.Once
-	loopbackRef  *loopback
-	loopbackErr  error
+	loopbackMu  sync.Mutex
+	loopbackRef *loopback
 )
 
 // loopbackEndpoint starts the local endpoint on first use and returns it.
 func loopbackEndpoint() (*loopback, error) {
-	loopbackOnce.Do(func() { loopbackRef, loopbackErr = startLoopback() })
-	return loopbackRef, loopbackErr
+	loopbackMu.Lock()
+	defer loopbackMu.Unlock()
+	if loopbackRef != nil {
+		return loopbackRef, nil
+	}
+	endpoint, err := startLoopback()
+	if err != nil {
+		return nil, err
+	}
+	loopbackRef = endpoint
+	return endpoint, nil
+}
+
+func shutdownLoopback() error {
+	loopbackMu.Lock()
+	endpoint := loopbackRef
+	loopbackRef = nil
+	if endpoint == nil {
+		loopbackMu.Unlock()
+		return nil
+	}
+	err := endpoint.shutdown()
+	loopbackMu.Unlock()
+	return err
 }
 
 // baseURL is what an auth record advertises so the host routes inference here.
@@ -72,6 +100,10 @@ func (l *loopback) authIDFromKey(key string) (string, bool) {
 }
 
 func startLoopback() (*loopback, error) {
+	return startLoopbackServer(nil)
+}
+
+func startLoopbackServer(handler http.Handler) (*loopback, error) {
 	// Loopback only. This endpoint speaks for a paid account, and nothing off
 	// this machine has any business reaching it.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -83,19 +115,60 @@ func startLoopback() (*loopback, error) {
 		_ = ln.Close()
 		return nil, fmt.Errorf("mint loopback key: %w", err)
 	}
-	l := &loopback{addr: ln.Addr().String(), secret: hex.EncodeToString(secret)}
+	l := &loopback{
+		addr:     ln.Addr().String(),
+		secret:   hex.EncodeToString(secret),
+		listener: ln,
+		done:     make(chan struct{}),
+	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", l.serveChat)
-	mux.HandleFunc("GET /v1/models", l.serveModels)
+	if handler == nil {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /v1/chat/completions", l.serveChat)
+		mux.HandleFunc("GET /v1/models", l.serveModels)
+		handler = mux
+	}
 	srv := &http.Server{
-		Handler: mux,
+		Handler: handler,
 		// The upstream turn is the slow part and it carries its own deadline;
 		// this one only has to outlast it.
 		ReadHeaderTimeout: 30 * time.Second,
 	}
-	go func() { _ = srv.Serve(ln) }()
+	l.server = srv
+	go func() {
+		defer close(l.done)
+		_ = srv.Serve(ln)
+	}()
 	return l, nil
+}
+
+func (l *loopback) shutdown() error {
+	if l == nil {
+		return nil
+	}
+	l.shutdownOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if l.server != nil {
+			l.shutdownErr = l.server.Shutdown(ctx)
+			if l.shutdownErr != nil {
+				_ = l.server.Close()
+			}
+		}
+		if l.listener != nil {
+			_ = l.listener.Close()
+		}
+		if l.done != nil {
+			select {
+			case <-l.done:
+			case <-time.After(time.Second):
+				if l.shutdownErr == nil {
+					l.shutdownErr = errors.New("loopback server did not stop")
+				}
+			}
+		}
+	})
+	return l.shutdownErr
 }
 
 // credentialFor resolves the account a request names to the credential this
@@ -137,15 +210,25 @@ func (l *loopback) serveChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	model, id, res, err := runChat(stored, payload.chatRequest, payload.Model, requestSessionID(r))
+	sessionID := requestSessionID(r)
+	model, id, res, err := runChat(r.Context(), stored, payload.chatRequest, payload.Model, sessionID)
 	if err != nil {
 		writeLoopbackError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
+	cancelParkedTool := func() {
+		if res.ToolCall != nil {
+			cancelPendingRun(storedCredentialKey(stored), sessionID, res.ToolCall.ID)
+		}
+	}
 	if !payload.Stream {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(completionJSON(model, id, res))
+		if _, err = w.Write(completionJSON(model, id, res)); err != nil {
+			cancelParkedTool()
+			return
+		}
+		res.commitHandoff()
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -154,12 +237,14 @@ func (l *loopback) serveChat(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 	for _, frame := range streamFrames(model, id, res) {
 		if _, err = w.Write(frame); err != nil {
+			cancelParkedTool()
 			return
 		}
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
+	res.commitHandoff()
 }
 
 // requestSessionID returns the stable downstream conversation identity CPA

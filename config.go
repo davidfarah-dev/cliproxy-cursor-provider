@@ -124,6 +124,7 @@ func applyConfig(body []byte) error {
 	mu.Lock()
 	current = cfg
 	mu.Unlock()
+	replaceConfiguredCredential(cfg.credential())
 	clearCursorClients()
 	return nil
 }
@@ -187,5 +188,29 @@ func httpClient() *http.Client {
 }
 
 func requestContext(d time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), d)
+	return requestContextFrom(context.Background(), d)
+}
+
+func requestContextFrom(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, d)
+}
+
+// requestContextForTurn propagates downstream cancellation until detach is
+// called. Detaching is reserved for a successfully delivered tool call whose
+// live Cursor stream must survive into the following HTTP request.
+func requestContextForTurn(parent context.Context, d time.Duration) (context.Context, context.CancelFunc, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	stop := context.AfterFunc(parent, cancel)
+	var once sync.Once
+	detach := func() { once.Do(func() { stop() }) }
+	return ctx, func() {
+		detach()
+		cancel()
+	}, detach
 }

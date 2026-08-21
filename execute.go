@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -49,7 +50,7 @@ type chatTool struct {
 //
 // The reply names the model the client asked for, not the one an alias resolved
 // to, so an alias is invisible to the caller.
-func runChat(stored storedAuth, chat chatRequest, requestedModel, sessionID string) (string, string, runResult, error) {
+func runChat(parent context.Context, stored storedAuth, chat chatRequest, requestedModel, sessionID string) (string, string, runResult, error) {
 	rememberCredential(stored)
 
 	requested := strings.TrimSpace(requestedModel)
@@ -57,15 +58,20 @@ func runChat(stored storedAuth, chat chatRequest, requestedModel, sessionID stri
 		requested = chat.Model
 	}
 	sessionID = firstSessionID(sessionID, chat.PromptCacheKey)
-	ctx, cancel := requestContext(snapshot().timeout())
 	credentialKey := storedCredentialKey(stored)
 	if result, ok := lastToolResult(chat.Messages); ok {
 		if pending := takePendingRun(credentialKey, sessionID, result.ToolCallID); pending != nil {
+			if parent == nil {
+				parent = context.Background()
+			}
+			stop := context.AfterFunc(parent, pending.cancel)
 			res, err := resumePendingRun(pending, result)
+			stop()
 			if err != nil {
-				cancel()
 				return "", "", runResult{}, err
 			}
+			// A second tool call is another deliberate cross-request handoff.
+			// registerPendingRun has already parked it under the new call id.
 			return requested, "chatcmpl-" + newUUID(), res, nil
 		}
 		// Another provider may have produced this tool call before CPA fell
@@ -80,12 +86,17 @@ func runChat(stored storedAuth, chat chatRequest, requestedModel, sessionID stri
 
 	prompt := flattenMessages(chat.Messages)
 	if prompt == "" {
-		cancel()
 		return "", "", runResult{}, errors.New("no prompt content in messages")
 	}
+	ctx, cancel, detach := requestContextForTurn(parent, snapshot().timeout())
 	res, err := clientFor(stored).run(ctx, cancel, credentialKey, requested, chat.ReasoningEffort, prompt, sessionID, chat.Tools)
 	if err != nil {
 		return "", "", runResult{}, err
+	}
+	if res.ToolCall != nil {
+		// The handler commits this only after the OpenAI tool-call response has
+		// been delivered. Until then downstream cancellation still stops Cursor.
+		res.handoff = detach
 	}
 	return requested, "chatcmpl-" + newUUID(), res, nil
 }

@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
 )
 
@@ -70,6 +74,140 @@ func TestLoopbackAcceptsStableSessionHeaders(t *testing.T) {
 	req.Header.Set("X-Session-Affinity", "bad\nsession")
 	if got := requestSessionID(req); got != "" {
 		t.Errorf("control-bearing session was accepted: %q", got)
+	}
+}
+
+func TestLoopbackShutdownStopsListenerAndAllowsFreshEndpoint(t *testing.T) {
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAddr := endpoint.addr
+	if err := shutdownLoopback(); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	conn, err := net.DialTimeout("tcp", oldAddr, 100*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatalf("old loopback %s still accepts connections", oldAddr)
+	}
+	fresh, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh == endpoint || fresh.addr == oldAddr {
+		t.Fatalf("fresh endpoint reused shutdown instance/address: old=%p %s new=%p %s", endpoint, oldAddr, fresh, fresh.addr)
+	}
+}
+
+func TestMethodShutdownUsesLoopbackLifecycle(t *testing.T) {
+	endpoint, err := loopbackEndpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := handleMethod(pluginabi.MethodPluginShutdown, nil)
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("shutdown response = %s, err=%v", raw, err)
+	}
+	conn, err := net.DialTimeout("tcp", endpoint.addr, 100*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("method shutdown left the listener accepting connections")
+	}
+}
+
+func TestLoopbackShutdownDrainsInflightHandler(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	endpoint, err := startLoopbackServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_, _ = io.WriteString(w, "ok")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = http.Get("http://" + endpoint.addr + "/inflight")
+	}()
+	<-started
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- endpoint.shutdown() }()
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("shutdown returned before handler drained: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	<-done
+}
+
+func TestLoopbackCancellationCancelsCursorRequest(t *testing.T) {
+	clearCursorClients()
+	clearKnownCredentials()
+	t.Cleanup(clearCursorClients)
+	t.Cleanup(clearKnownCredentials)
+
+	upstreamStarted := make(chan struct{})
+	upstreamCancelled := make(chan struct{})
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/connect+json")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		close(upstreamStarted)
+		<-r.Context().Done()
+		close(upstreamCancelled)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	stored := storedAuth{AccessToken: "cancel-token", AuthID: "cancel-account", MachineID: "machine", MacMachineID: "mac"}
+	client := newCursorClient(stored.AccessToken, stored.MachineID, stored.MacMachineID, time.Minute)
+	client.http = upstream.Client()
+	client.http.Timeout = time.Minute
+	client.agentBase = upstream.URL
+	client.cached = []cursorModel{{ModelID: "test-model", DisplayModelID: "test-model"}}
+	clientMu.Lock()
+	clientPool[cursorClientKey(stored, snapshot().timeout())] = client
+	clientMu.Unlock()
+	rememberCredential(stored)
+
+	endpoint := &loopback{secret: "test-secret"}
+	downstream := httptest.NewServer(http.HandlerFunc(endpoint.serveChat))
+	defer downstream.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, downstream.URL,
+		strings.NewReader(`{"model":"test-model","messages":[{"role":"user","content":"wait"}]}`))
+	req.Header.Set("Authorization", "Bearer "+endpoint.keyFor(stored.AuthID))
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	<-upstreamStarted
+	cancel()
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("downstream cancellation did not cancel Cursor request")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("downstream handler did not return after cancellation")
 	}
 }
 
@@ -223,12 +361,17 @@ func TestAuthDataAdvertisesTheLoopback(t *testing.T) {
 		t.Errorf("session forwarding attribute = %q", got)
 	}
 	rules, ok := auth.Metadata["request_scoped_errors"].([]map[string]any)
-	if !ok || len(rules) != 1 || rules[0]["status"] != 502 || rules[0]["action"] != "continue" {
-		t.Errorf("stall classification rules = %#v", auth.Metadata["request_scoped_errors"])
+	if !ok || len(rules) != 2 {
+		t.Fatalf("request classification rules = %#v", auth.Metadata["request_scoped_errors"])
 	}
-	matches, _ := rules[0]["match"].([]string)
-	if len(matches) != 1 || !strings.Contains(matches[0], "no meaningful activity") {
-		t.Errorf("stall match = %#v", matches)
+	for index, phrase := range []string{"no meaningful activity", "does not support client-executed tools"} {
+		if rules[index]["status"] != 502 || rules[index]["action"] != "continue" {
+			t.Errorf("rule %d = %#v", index, rules[index])
+		}
+		matches, _ := rules[index]["match"].([]string)
+		if len(matches) != 1 || !strings.Contains(matches[0], phrase) {
+			t.Errorf("rule %d match = %#v", index, matches)
+		}
 	}
 	account, ok := endpoint.authIDFromKey(auth.Attributes["api_key"])
 	if !ok {

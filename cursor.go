@@ -91,6 +91,15 @@ type runResult struct {
 	Thinking string
 	Usage    tokenUsage
 	ToolCall *clientToolCall
+	handoff  func()
+}
+
+func (r *runResult) commitHandoff() {
+	if r == nil || r.handoff == nil {
+		return
+	}
+	r.handoff()
+	r.handoff = nil
 }
 
 type clientToolCall struct {
@@ -169,6 +178,10 @@ func (c *cursorClient) run(ctx context.Context, cancel context.CancelFunc, crede
 	if err != nil {
 		cancel()
 		return res, err
+	}
+	if len(tools) > 0 && !cursorModelSupportsClientTools(details.ModelID) {
+		cancel()
+		return res, fmt.Errorf("Cursor model %s does not support client-executed tools", details.ModelID)
 	}
 
 	conversationID := cursorConversationID(sessionID)
@@ -533,6 +546,13 @@ func (t turnEnded) usage() tokenUsage {
 
 // ---------- helpers ----------
 
+func cursorModelSupportsClientTools(modelID string) bool {
+	// Every Fable 5 variant currently accepts text inference but produces only
+	// heartbeats when MCP tools are present. Keep text available and fail tool
+	// requests before billing time is wasted on a turn that cannot progress.
+	return !strings.Contains(strings.ToLower(strings.TrimSpace(modelID)), "fable-5")
+}
+
 func clientCallFromExec(exec *execServerMessage) (*clientToolCall, error) {
 	if exec == nil || exec.MCPArgs == nil {
 		return nil, errors.New("Cursor sent an empty tool execution request")
@@ -556,19 +576,29 @@ func clientCallFromExec(exec *execServerMessage) (*clientToolCall, error) {
 }
 
 func cleanToolCallID(value string) string {
-	value = strings.TrimSpace(value)
+	original := strings.TrimSpace(value)
 	var b strings.Builder
-	for _, r := range value {
+	changed := false
+	for _, r := range original {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
 			b.WriteRune(r)
 		} else {
 			b.WriteByte('_')
+			changed = true
 		}
 	}
 	value = b.String()
-	if len(value) > 120 {
-		sum := sha256.Sum256([]byte(value))
-		value = value[:87] + "_" + hex.EncodeToString(sum[:16])
+	if value == "" {
+		return ""
+	}
+	if changed || len(value) > 120 {
+		sum := sha256.Sum256([]byte(original))
+		suffix := "_" + hex.EncodeToString(sum[:16])
+		limit := 120 - len(suffix)
+		if len(value) > limit {
+			value = value[:limit]
+		}
+		value += suffix
 	}
 	return value
 }

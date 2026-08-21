@@ -56,6 +56,54 @@ func testRun(c *cursorClient, prompt, sessionID string, tools []chatTool) (runRe
 	return c.run(ctx, cancel, "test-credential", "test-model", "", prompt, sessionID, tools)
 }
 
+func TestRunRejectsFableToolsBeforeNetwork(t *testing.T) {
+	called := false
+	c, done := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		http.Error(w, "must not be called", http.StatusInternalServerError)
+	}))
+	defer done()
+	c.cached = []cursorModel{{ModelID: "claude-fable-5-thinking-high", DisplayModelID: "claude-fable-5-thinking-high"}}
+	var tools []chatTool
+	if err := json.Unmarshal([]byte(`[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]`), &tools); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	_, err := c.run(ctx, cancel, "credential", "claude-fable-5-thinking-high", "", "hi", "session", tools)
+	if err == nil || !strings.Contains(err.Error(), "does not support client-executed tools") {
+		t.Fatalf("error = %v", err)
+	}
+	if called {
+		t.Fatal("Fable tool request reached Cursor network")
+	}
+}
+
+func TestFableToolSupportIsRejectedWithoutHidingText(t *testing.T) {
+	if cursorModelSupportsClientTools("claude-fable-5-thinking-high") {
+		t.Fatal("Fable tool support was advertised despite live all-variant stalls")
+	}
+	if !cursorModelSupportsClientTools("claude-opus-5-thinking-high") || !cursorModelSupportsClientTools("composer-2.5") {
+		t.Fatal("supported model was rejected")
+	}
+}
+
+func TestCleanToolCallIDPreservesDistinctPunctuation(t *testing.T) {
+	colon := cleanToolCallID("call:a")
+	slash := cleanToolCallID("call/a")
+	if colon == slash {
+		t.Fatalf("distinct raw ids collided: %q", colon)
+	}
+	if colon == "call_a" || slash == "call_a" {
+		t.Fatalf("changed id lacks collision-resistant suffix: colon=%q slash=%q", colon, slash)
+	}
+	if got := cleanToolCallID("safe_call-1"); got != "safe_call-1" {
+		t.Errorf("safe id changed: %q", got)
+	}
+	if len(colon) > 120 || len(slash) > 120 {
+		t.Errorf("cleaned id too long: %d/%d", len(colon), len(slash))
+	}
+}
+
 // A completed turn yields its text, its reasoning and the backend's counts.
 func TestRunAssemblesACompletedTurn(t *testing.T) {
 	c, done := testClient(t, connectStream(t,

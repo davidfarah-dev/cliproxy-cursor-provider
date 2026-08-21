@@ -213,6 +213,45 @@ func TestPendingRunsWithoutSessionUseToolCallID(t *testing.T) {
 	}
 }
 
+func TestToolResultRequestCancellationStopsPendingCursorRun(t *testing.T) {
+	closeAllPendingRuns()
+	t.Cleanup(closeAllPendingRuns)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	responseReader, _ := io.Pipe()
+	requestReader, requestWriter := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, requestReader) }()
+	pending := &pendingRun{
+		ctx: ctx, cancel: cancel, body: responseReader, writer: requestWriter,
+		credentialKey: "credential", sessionID: "session",
+	}
+	call, err := registerPendingRun(pending, &execServerMessage{
+		ID: 1, ExecID: "exec", MCPArgs: &mcpArgs{ToolCallID: "call-1", ToolName: "bash"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, cancelParent := context.WithCancel(context.Background())
+	chat := chatRequest{Model: "model", Messages: []chatMessage{{
+		Role: "tool", ToolCallID: call.ID, Content: json.RawMessage(`"result"`),
+	}}}
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, err := runChat(parent, storedAuth{AccessToken: "token"}, chat, "model", "session")
+		done <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancelParent()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled tool-result continuation succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tool-result cancellation did not stop Cursor run")
+	}
+}
+
 func TestCloseAllPendingRunsCancelsStreams(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	pending := &pendingRun{ctx: ctx, cancel: cancel, credentialKey: "cred", sessionID: "session", toolCallID: "call"}

@@ -104,6 +104,12 @@ func closeAllPendingRuns() {
 	}
 }
 
+func cancelPendingRun(credentialKey, sessionID, toolCallID string) {
+	if pending := takePendingRun(credentialKey, sessionID, toolCallID); pending != nil {
+		pending.close()
+	}
+}
+
 func takePendingRun(credentialKey, sessionID, toolCallID string) *pendingRun {
 	key := pendingKey(credentialKey, sessionID, toolCallID)
 	pendingMu.Lock()

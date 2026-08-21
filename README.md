@@ -208,6 +208,10 @@ with the downstream coding client.
 
 ## Limitations
 
+- **Fable 5 is text-only through Cursor.** All ten currently available Fable 5 variants, from low
+  through max and in both thinking/non-thinking forms, accept text inference but emit only
+  heartbeats when client tools are present. Tool-enabled Fable requests therefore fail immediately
+  as request-scoped so CPA can fall back, instead of waiting for the stall timeout.
 - **Streaming is replayed, not live.** The backend streams token by token, but each assistant phase
   is assembled before it is rendered. Tool calls return promptly, but text/reasoning deltas are
   replayed after that phase completes rather than forwarded token by token.
