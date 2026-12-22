@@ -61,6 +61,7 @@ refreshes automatically) and create the marker `auths/cursor.json` containing `{
 | `timeout_seconds` | `600` | Per-request timeout. |
 | `credential_priority` | `-100` | CPA priority tier. |
 | `model_aliases` | *(none)* | Exceptional `alias=cursor-model` renames; effort folding is automatic. |
+| `client_version` | `3.35.11` | Cursor version to present. Set it to a current one when Cursor answers "Update Required". |
 
 ## Limitations
 
@@ -86,7 +87,7 @@ a live end-to-end test with real token counts.
 
 ## Compatibility
 
-Plugin C ABI v1, verified against CLIProxyAPI v7.2.137 and Cursor 3.16.29 (2026-08-20). This
+Plugin C ABI v1, verified against CLIProxyAPI v8.1.35 and Cursor 3.35.11 (2026-12-22). This
 talks to an interface Cursor does not document; see [docs/protocol.md](docs/protocol.md) for what
 was verified and how to re-derive it.
 

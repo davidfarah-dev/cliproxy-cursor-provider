@@ -1,6 +1,7 @@
 # Cursor agent backend: the wire protocol
 
-Everything here was verified live against Cursor 3.16.29 on 2026-08-20. It is what a
+Everything here was verified live against Cursor 3.16.29 on 2026-08-20. Inference, tool calls,
+sign-in and refresh were verified again as 3.35.11 on 2026-12-22. It is what a
 pure-Go client needs; no CLI, no bundled runtime, no subprocess.
 
 ## Endpoint
@@ -53,14 +54,14 @@ It is a WorkOS session JWT (`iss=https://authentication.cursor.sh`, `aud=https:/
 
 ## Headers
 
-Beyond `authorization`, the client sends the set below. The version gate on the *old*
-endpoint keys on these; the agent backend is more forgiving, but send them anyway.
+Beyond `authorization`, the client sends the set below. The agent backend also
+gates on the version: from 2026-12-14 it refused 3.16.29 with "Update Required".
 
 ```
 content-type: application/connect+json     (or application/connect+proto)
 connect-protocol-version: 1
 x-cursor-checksum: <see below>
-x-cursor-client-version: 3.16.29
+x-cursor-client-version: 3.35.11
 x-cursor-client-type: ide                  # "glass" when the Glass layout is active
 x-cursor-client-os: darwin
 x-cursor-client-arch: arm64
@@ -235,13 +236,13 @@ The access token is a WorkOS session JWT (`iss=https://authentication.cursor.sh`
 POST https://api2.cursor.sh/oauth/token
 content-type: application/json
 
-{"grant_type":"refresh_token","client_id":"KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB","refresh_token":"…"}
+{"grant_type":"refresh_token","refresh_token":"…"}
 ```
 
-The client id is Cursor's own for the production backend. The reply is `{"access_token":…}` in
-snake_case, unlike the camelCase poll reply. A reply carrying `shouldLogout: true` means the
-session was ended upstream and the credential is dead; the refresh token is not always rotated,
-so keep the working one when the reply carries none.
+The reply is `{"access_token":…}` in snake_case, unlike the camelCase poll reply. When it carries no
+`refresh_token`, the new access token is also the next refresh token; the old one expires with its
+session. A reply carrying `shouldLogout: true` means the session was ended upstream and the
+credential is dead.
 
 ### Device identity
 
