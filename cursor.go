@@ -35,16 +35,25 @@ const (
 	// the subscription and usage reads behind the quota view.
 	apiEndpoint = "https://api2.cursor.sh"
 
-	// userAgent identifies this client to the account plane.
-	userAgent = "Cursor/" + clientVersion
-
-	// clientVersion is the Cursor build this client presents itself as. The
-	// backend gates on it, so it has to track a version Cursor still accepts.
-	clientVersion = "3.16.29"
+	// defaultClientVersion is the Cursor build this client was checked against.
+	// The backend refuses builds it has retired with "Update Required", so this
+	// has to track a version Cursor still accepts. client_version overrides it.
+	defaultClientVersion = "3.35.11"
 
 	// connectEndFlag marks the final frame of a Connect stream.
 	connectEndFlag = 0x02
 )
+
+// clientVersion is the Cursor build requests are presented as.
+func clientVersion() string {
+	if v := strings.TrimSpace(snapshot().ClientVersion); v != "" {
+		return v
+	}
+	return defaultClientVersion
+}
+
+// userAgent identifies this client to the account plane.
+func userAgent() string { return "Cursor/" + clientVersion() }
 
 // cursorClient talks to the agent backend on behalf of one Cursor account.
 // It is safe for concurrent use.
@@ -382,7 +391,7 @@ func (c *cursorClient) newRequest(ctx context.Context, base, method, contentType
 	h.Set("content-type", contentType)
 	h.Set("connect-protocol-version", "1")
 	h.Set("x-cursor-checksum", checksum(c.machineID, c.macMachineID))
-	h.Set("x-cursor-client-version", clientVersion)
+	h.Set("x-cursor-client-version", clientVersion())
 	h.Set("x-cursor-client-type", "ide")
 	h.Set("x-cursor-client-device-type", "desktop")
 	h.Set("x-ghost-mode", "false")
@@ -960,8 +969,8 @@ func (c *cursorClient) accountGet(ctx context.Context, path string, out any) err
 		return err
 	}
 	req.Header.Set("authorization", "Bearer "+c.token)
-	req.Header.Set("user-agent", userAgent)
-	req.Header.Set("x-cursor-client-version", clientVersion)
+	req.Header.Set("user-agent", userAgent())
+	req.Header.Set("x-cursor-client-version", clientVersion())
 
 	resp, err := c.http.Do(req)
 	if err != nil {

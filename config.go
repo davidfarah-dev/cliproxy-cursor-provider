@@ -39,6 +39,9 @@ type config struct {
 	// an id another provider also offers can be routed to either. Written as
 	// "alias=cursor-model" pairs, comma separated.
 	ModelAliases string `yaml:"model_aliases"`
+	// ClientVersion overrides the Cursor build this client presents itself as,
+	// so a retired version can be replaced without a new plugin build.
+	ClientVersion string `yaml:"client_version"`
 }
 
 // timeout is the configured per-turn bound, or the default when unset.

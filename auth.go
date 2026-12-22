@@ -28,8 +28,9 @@ const (
 	// websiteEndpoint hosts the browser-facing login page.
 	websiteEndpoint = "https://cursor.com"
 
-	// authClientID is Cursor's own OAuth client id for the production backend.
-	authClientID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
+	// refreshInterval keeps a session, which runs about 60 days, well clear of
+	// expiry without polling the account plane hard.
+	refreshInterval = 24 * time.Hour
 
 	// loginExpiry bounds one login attempt.
 	loginExpiry = 10 * time.Minute
@@ -47,6 +48,9 @@ type storedAuth struct {
 	// account to keep presenting the same device.
 	MachineID    string `json:"machine_id"`
 	MacMachineID string `json:"mac_machine_id"`
+	// LastRefresh is when the tokens were last issued, RFC 3339. The host reads
+	// it to schedule the next refresh across restarts.
+	LastRefresh string `json:"last_refresh,omitempty"`
 }
 
 // loginState is the opaque state the host carries between start and poll.
@@ -156,9 +160,9 @@ func pollLogin(ctx context.Context, client *http.Client, state loginState) (poll
 	if err != nil {
 		return loginPending, auth, err
 	}
-	req.Header.Set("x-cursor-client-version", clientVersion)
+	req.Header.Set("x-cursor-client-version", clientVersion())
 	req.Header.Set("x-cursor-client-type", "ide")
-	req.Header.Set("user-agent", userAgent)
+	req.Header.Set("user-agent", userAgent())
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -197,6 +201,7 @@ func pollLogin(ctx context.Context, client *http.Client, state loginState) (poll
 		AuthID:       body.AuthID,
 		MachineID:    state.machineID(),
 		MacMachineID: state.macMachineID(),
+		LastRefresh:  time.Now().UTC().Format(time.RFC3339),
 	}, nil
 }
 
@@ -208,7 +213,6 @@ func refreshAccessToken(ctx context.Context, client *http.Client, auth storedAut
 
 	payload, err := json.Marshal(map[string]string{
 		"grant_type":    "refresh_token",
-		"client_id":     authClientID,
 		"refresh_token": auth.RefreshToken,
 	})
 	if err != nil {
@@ -220,8 +224,9 @@ func refreshAccessToken(ctx context.Context, client *http.Client, auth storedAut
 		return auth, err
 	}
 	req.Header.Set("content-type", "application/json")
+	req.Header.Set("x-cursor-client-version", clientVersion())
 	req.Header.Set("x-cursor-client-type", "ide")
-	req.Header.Set("user-agent", userAgent)
+	req.Header.Set("user-agent", userAgent())
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -251,11 +256,13 @@ func refreshAccessToken(ctx context.Context, client *http.Client, auth storedAut
 
 	refreshed := auth
 	refreshed.AccessToken = body.AccessToken
-	// The backend does not always rotate the refresh token; keep the working one
-	// when it sends none rather than blanking it.
-	if body.RefreshToken != "" {
-		refreshed.RefreshToken = body.RefreshToken
+	// The backend does not always send a refresh token. Cursor's client then
+	// refreshes with the new access token; the old one expires with its session.
+	refreshed.RefreshToken = body.RefreshToken
+	if refreshed.RefreshToken == "" {
+		refreshed.RefreshToken = body.AccessToken
 	}
+	refreshed.LastRefresh = time.Now().UTC().Format(time.RFC3339)
 	return refreshed, nil
 }
 

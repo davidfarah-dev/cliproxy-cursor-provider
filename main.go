@@ -64,7 +64,7 @@ const (
 	// pluginID must match the artifact filename minus its extension, and is the
 	// key under plugins.configs in the host's config.yaml.
 	pluginID = "cursor"
-	version  = "0.4.2-native-tools.2"
+	version  = "0.4.3"
 	author   = "David Farah"
 	repoURL  = "https://github.com/davidfarah2003/cliproxy-cursor-provider"
 
@@ -237,6 +237,7 @@ func registration() map[string]any {
 				{Name: "timeout_seconds", Type: pluginapi.ConfigFieldTypeInteger, Description: "Per-request timeout in seconds. Defaults to 600."},
 				{Name: "credential_priority", Type: pluginapi.ConfigFieldTypeInteger, Description: "CPA routing priority. Defaults to -100 so Cursor is a fallback behind first-party subscriptions."},
 				{Name: "model_aliases", Type: pluginapi.ConfigFieldTypeString, Description: "Optional alias=cursor-model pairs, comma separated. Registers each alias as a model this account can serve, so it joins the same routing pool as another provider offering that id."},
+				{Name: "client_version", Type: pluginapi.ConfigFieldTypeString, Description: "Optional. The Cursor version to present. Set it when Cursor answers \"Update Required\". Defaults to " + defaultClientVersion + "."},
 			},
 		},
 		"capabilities": map[string]any{
@@ -331,10 +332,8 @@ func authRefresh(body []byte) []byte {
 		return errorEnvelope("endpoint_unavailable", err.Error())
 	}
 	return okEnvelope(pluginapi.AuthRefreshResponse{
-		Auth: auth,
-		// Cursor's session tokens run about 60 days; refreshing daily keeps one
-		// well clear of expiry without polling the account plane hard.
-		NextRefreshAfter: time.Now().Add(24 * time.Hour).UTC(),
+		Auth:             auth,
+		NextRefreshAfter: time.Now().Add(refreshInterval).UTC(),
 	})
 }
 
@@ -384,7 +383,7 @@ func authData(stored storedAuth) (pluginapi.AuthData, error) {
 	if id == "" {
 		id = pluginID
 	}
-	return pluginapi.AuthData{
+	auth := pluginapi.AuthData{
 		Provider:    pluginID,
 		ID:          id,
 		FileName:    pluginID + "-" + id + ".json",
@@ -423,7 +422,17 @@ func authData(stored storedAuth) (pluginapi.AuthData, error) {
 			"priority":                  strconv.Itoa(snapshot().credentialPriority()),
 			"header:X-Session-Affinity": "$X-Session-Affinity",
 		},
-	}, nil
+	}
+	if stored.RefreshToken != "" {
+		// The api_key above makes the host class this as a static key, which it
+		// never refreshes. This is a signed-in session, so say so.
+		auth.Attributes["auth_kind"] = "oauth"
+		auth.Metadata["refresh_interval_seconds"] = int(refreshInterval / time.Second)
+		if stored.LastRefresh != "" {
+			auth.Metadata["last_refresh"] = stored.LastRefresh
+		}
+	}
+	return auth, nil
 }
 
 func decodeStoredAuth(raw []byte) (storedAuth, error) {
