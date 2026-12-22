@@ -199,7 +199,8 @@ func (c *cursorClient) run(ctx context.Context, cancel context.CancelFunc, crede
 		"harness":                  "pi",
 		"clientSupportsSendToUser": false,
 	}
-	if mcpTools := cursorMCPTools(tools); len(mcpTools) > 0 {
+	mcpTools := cursorMCPTools(tools)
+	if len(mcpTools) > 0 {
 		runRequest["mcpTools"] = map[string]any{"mcpTools": mcpTools}
 	}
 	payload, err := json.Marshal(map[string]any{"runRequest": runRequest})
@@ -220,6 +221,7 @@ func (c *cursorClient) run(ctx context.Context, cancel context.CancelFunc, crede
 		writer:        requestWriter,
 		credentialKey: credentialKey,
 		sessionID:     sessionID,
+		mcpTools:      mcpTools,
 	}
 	pending.startHeartbeats(cursorHeartbeatInterval)
 
@@ -280,9 +282,9 @@ func readCursorPhase(body io.Reader, activity func(meaningful bool)) (runResult,
 				return false
 			}
 		}
-		if f.ExecServerMessage != nil && f.ExecServerMessage.MCPArgs != nil {
+		if f.ExecServerMessage != nil {
 			copy := *f.ExecServerMessage
-			if copy.MCPArgs.ToolCallID == "" && pendingTool != nil {
+			if copy.MCPArgs != nil && copy.MCPArgs.ToolCallID == "" && pendingTool != nil {
 				copy.MCPArgs.ToolCallID = pendingTool.CallID
 			}
 			exec = &copy
@@ -478,8 +480,7 @@ type serverFrame struct {
 		ThinkingDelta *struct{ Text string } `json:"thinkingDelta"`
 		Heartbeat     *struct{}              `json:"heartbeat"`
 		TurnEnded     *turnEnded             `json:"turnEnded"`
-		// ToolCallStarted means the server is waiting on this client to run a
-		// tool. This gateway never answers one, so the turn cannot complete.
+		// Tool metadata precedes the execution request on the same stream.
 		ToolCallStarted *toolCallStarted `json:"toolCallStarted"`
 	} `json:"interactionUpdate"`
 	ExecServerMessage *execServerMessage `json:"execServerMessage"`
@@ -487,9 +488,46 @@ type serverFrame struct {
 }
 
 type execServerMessage struct {
-	ID      uint32   `json:"id"`
-	ExecID  string   `json:"execId"`
-	MCPArgs *mcpArgs `json:"mcpArgs"`
+	ID               uint32            `json:"id"`
+	ExecID           string            `json:"execId"`
+	MCPArgs          *mcpArgs          `json:"mcpArgs"`
+	MCPStateExecArgs *mcpStateExecArgs `json:"mcpStateExecArgs"`
+	NativeKind       string            `json:"-"`
+	NativeArgs       map[string]any    `json:"-"`
+}
+
+func (e *execServerMessage) UnmarshalJSON(raw []byte) error {
+	type plain execServerMessage
+	var parsed plain
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return err
+	}
+	*e = execServerMessage(parsed)
+	if e.MCPArgs != nil || e.MCPStateExecArgs != nil {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for name, value := range fields {
+		if !strings.HasSuffix(name, "Args") && !strings.HasSuffix(name, "Request") {
+			continue
+		}
+		if e.NativeKind != "" {
+			return errors.New("Cursor sent multiple native execution requests")
+		}
+		e.NativeKind = name
+		if err := json.Unmarshal(value, &e.NativeArgs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type mcpStateExecArgs struct {
+	ServerIdentifiers []string `json:"serverIdentifiers"`
+	KickOnly          bool     `json:"kickOnly"`
 }
 
 type mcpArgs struct {

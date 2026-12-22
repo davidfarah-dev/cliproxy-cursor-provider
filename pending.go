@@ -21,6 +21,7 @@ type pendingRun struct {
 	credentialKey string
 	sessionID     string
 	toolCallID    string
+	mcpTools      []map[string]any
 	exec          execServerMessage
 	writeMu       sync.Mutex
 	once          sync.Once
@@ -146,7 +147,7 @@ func (p *pendingRun) readPhase(timeout time.Duration) (runResult, *execServerMes
 		return empty, nil, errors.New("Cursor run has no response stream")
 	}
 	if timeout <= 0 {
-		return readCursorPhase(p.body, nil)
+		return p.readServerPhase(nil)
 	}
 	touch := make(chan struct{}, 1)
 	stop := make(chan struct{})
@@ -175,7 +176,7 @@ func (p *pendingRun) readPhase(timeout time.Duration) (runResult, *execServerMes
 			}
 		}
 	}()
-	res, exec, err := readCursorPhase(p.body, func(meaningful bool) {
+	res, exec, err := p.readServerPhase(func(meaningful bool) {
 		if !meaningful {
 			return
 		}
@@ -191,6 +192,53 @@ func (p *pendingRun) readPhase(timeout time.Duration) (runResult, *execServerMes
 	default:
 		return res, exec, err
 	}
+}
+
+// Tool discovery is an upstream control exchange, not a downstream tool call.
+// Keep reading the same phase after replying so text, thinking and usage survive.
+func (p *pendingRun) readServerPhase(activity func(bool)) (runResult, *execServerMessage, error) {
+	var result runResult
+	rejected := 0
+	for {
+		phase, exec, err := readCursorPhase(p.body, activity)
+		result.Text += phase.Text
+		result.Thinking += phase.Thinking
+		result.Usage = phase.Usage
+		if err != nil || exec == nil || exec.MCPArgs != nil {
+			return result, exec, err
+		}
+		if exec.MCPStateExecArgs != nil {
+			if err := p.sendMCPState(exec); err != nil {
+				return result, nil, err
+			}
+			continue
+		}
+		rejected++
+		if rejected > 4 {
+			return result, nil, fmt.Errorf("Cursor repeatedly requested unavailable native tools: %s", exec.NativeKind)
+		}
+		if err := p.rejectNativeTool(exec); err != nil {
+			return result, nil, err
+		}
+	}
+}
+
+func (p *pendingRun) sendMCPState(exec *execServerMessage) error {
+	servers := []any{}
+	if len(p.mcpTools) > 0 {
+		servers = append(servers, map[string]any{
+			"serverName": "openai", "serverIdentifier": "openai", "tools": p.mcpTools,
+		})
+	}
+	if err := p.writeMessage(map[string]any{"execClientMessage": map[string]any{
+		"id": exec.ID, "execId": exec.ExecID,
+		"mcpStateExecResult": map[string]any{"success": map[string]any{"servers": servers}},
+	}}); err != nil {
+		return err
+	}
+	return p.writeMessage(map[string]any{"execClientControlMessage": map[string]any{
+		"streamClose": map[string]any{"id": exec.ID},
+	}})
 }
 
 func resumePendingRun(pending *pendingRun, result toolResult) (runResult, error) {

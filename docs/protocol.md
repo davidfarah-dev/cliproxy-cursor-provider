@@ -156,6 +156,20 @@ The client replies on the request side of the same HTTP/2 stream with
 sends `clientHeartbeat` every five seconds, matching Cursor's client. The server resumes inference
 and eventually emits `turnEnded` with accounting for the entire loop.
 
+Before calling a tool, the backend can send `execServerMessage.mcpStateExecArgs` to refresh its
+catalog. Reply with `execClientMessage.mcpStateExecResult.success.servers`, using the request's
+execution id. Each server supplies `serverName`, `serverIdentifier` and the current tool definitions.
+Close that execution with `execClientControlMessage.streamClose`, then continue reading the original
+turn. This exchange also occurs during tool-result continuations. Ignoring it leaves the backend
+waiting for a response while it sends only heartbeats. This handshake was verified live on 2026-10-28.
+
+The backend can also choose built-in workspace tools such as `readArgs` or `shellStreamArgs` even when caller tools
+are advertised as MCP tools. The gateway replies with a typed native error and closes that
+execution, allowing the agent to choose an advertised MCP tool on the same live turn. It never
+reads caller paths or executes commands on the server. Unknown native operations fail explicitly;
+repeated unavailable requests are bounded instead of waiting for the idle timeout. This path was
+reproduced live on 2026-11-23 with Cursor 3.22.12 schemas.
+
 Cursor's own agent client aborts a stream after 30 seconds without meaningful activity. The bridge
 uses the same guard: text, thinking, tool, error, and terminal frames reset it; server heartbeat-only
 traffic does not. This bounds a stuck run without shortening the overall timeout of a long but active

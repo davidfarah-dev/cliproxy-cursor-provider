@@ -42,7 +42,8 @@ refreshes automatically) and create the marker `auths/cursor.json` containing `{
   from the backend's own `turnEnded` frames. Session-affinity headers map deterministically onto
   Cursor's session ids, preserving prompt-cache locality.
 - **Tool calling.** OpenAI tools are published to Cursor as MCP definitions; tool calls come back
-  as normal `tool_calls` completions and results resume the same live Cursor turn. Execution
+  as normal `tool_calls` completions and results resume the same live Cursor turn. The bridge answers
+  Cursor's MCP-state refresh handshake before a tool call or continuation. Tool execution
   stays with your coding client, never the gateway host. Stalled turns abort after 30s and are
   classified request-scoped, so CPA retries or falls back without cooling the credential.
 - **Quota page.** A **Cursor Quota** panel page shows each account's plan, subscription state,
